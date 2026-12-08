@@ -16,9 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-14, target: aarch64-apple-darwin }
-          # GitHub retired the Intel macos-13 image; cross-compile on arm64.
-          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          # GitHub retired the Intel macos-13 and the arm64 macos-14 images; build on the current arm64 image and cross-compile Intel.
+          - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
