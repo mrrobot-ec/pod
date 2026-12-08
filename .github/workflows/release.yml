@@ -16,37 +16,46 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          # GitHub retired the Intel macos-13 and the arm64 macos-14 images; build on the current arm64 image and cross-compile Intel.
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # GitHub retired the Intel macos-13 and the arm64 macos-14 images,
+          # and its arm64 macOS runners are scarce: one macos-latest runner
+          # builds both macOS targets (Intel is cross-compiled).
+          - { os: macos-latest, name: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin" }
+          - { os: ubuntu-24.04, name: linux-x86_64, targets: "x86_64-unknown-linux-gnu" }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64, targets: "aarch64-unknown-linux-gnu" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.97.1"
-          targets: ${{ matrix.target }}
+      - name: toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          for target in ${{ matrix.targets }}; do rustup target add "$target"; done
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --target ${{ matrix.target }}
+      - name: build
+        shell: bash
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --target "$target"
+          done
       - name: package
         shell: bash
         run: |
-          asset="pod-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir dist
-          cp "target/${{ matrix.target }}/release/pod" dist/pod
-          tar -czf "dist/${asset}.tar.gz" -C dist pod
-          rm dist/pod
-          cd dist
-          if command -v sha256sum >/dev/null; then
-            sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256"
-          else
-            shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256"
-          fi
+          for target in ${{ matrix.targets }}; do
+            asset="pod-${GITHUB_REF_NAME}-${target}"
+            cp "target/${target}/release/pod" dist/pod
+            tar -czf "dist/${asset}.tar.gz" -C dist pod
+            rm dist/pod
+            if command -v sha256sum >/dev/null; then
+              (cd dist && sha256sum "${asset}.tar.gz" > "${asset}.tar.gz.sha256")
+            else
+              (cd dist && shasum -a 256 "${asset}.tar.gz" > "${asset}.tar.gz.sha256")
+            fi
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: dist/*
 
   publish:
