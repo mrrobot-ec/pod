@@ -221,13 +221,16 @@ Every worker receipt (stop, abandon, retain, release) has this layout, and like 
 
 Errors: `store_access_denied`. A close that cannot be confirmed leaves `release_unknown` and exits 1. Exit 0 otherwise.
 
-## `pod worker-gc [--run <id>] [--include-retained]`
+## `pod worker-gc [--run <id>] [--include-retained] [--include-restored]`
 
 Releases every worker of the Run that is `reclaimable`, `release_pending`, or `release_unknown`, each exactly as `worker-release` would: the final screen is archived, then the tab closes only if pod created it, and the spaces herdr opened for it close (including the parent-space retry). Retained workers are kept, because retain is a choice already made, and active workers are still working; both are listed in `kept` with their reason. With `--include-retained`, retained workers are released too, each exactly as `worker-release` would, so a sweep can close the panes of workers nobody came back to; `check --wait`'s acknowledged sweep never does. Without `--run` the Run bound to the caller's terminal is swept. Acknowledging a `worker_done` releases its worker on its own, and `check --wait` runs the acknowledged subset of this sweep before it blocks (config `auto_release`), so `worker-gc` is for the rest: workers stopped or abandoned without a report, and whatever `worker-list --terminal-state reclaimable` still returns.
 
+With `--include-restored`, the panes where herdr restored the session of an ended worker of this Run are closed too (`pod status` lists them as `restoredOrphans`). A session with an active Dispatch, a worker's own live pane, a pane pod did not create, a pane a person took over, and the caller's pane are never closed. A person who resumed an ended worker's session by hand looks the same as a restore, so read the list first.
+
 ```json
 {"runId": "run_8f2c1a", "released": [{"dispatchId": "ctx_9d41e7", "state": "released", "outcome": "released", "closedTabs": ["t_7"], "closedPanes": [], "closedWorkspaces": [], "leftAlone": [], "...": "a worker-release receipt"}],
- "kept": [{"dispatchId": "ctx_4b0c22", "terminalState": "retained", "reason": "retained"}]}
+ "kept": [{"dispatchId": "ctx_4b0c22", "terminalState": "retained", "reason": "retained"}],
+ "restoredClosed": [{"paneId": "p_44", "sessionId": "0198c1", "handle": "terra-k3x9", "dispatchId": "ctx_1a7f30", "runId": "run_8f2c1a"}]}
 ```
 
 Errors: `store_access_denied`; a usage error when no Run is bound and `--run` is absent. Exit 1 when any release could not be confirmed (`release_unknown`), 0 otherwise.

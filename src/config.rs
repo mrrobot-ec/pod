@@ -47,6 +47,15 @@ pub struct Defaults {
     /// How long `worker-start` waits, with the brief not yet typed, for a
     /// person to answer a prompt a launching agent stopped at.
     pub launch_prompt_wait_ms: u64,
+    /// Minutes after dispatch a worker may show no transcript and send no
+    /// message before pod reports it as not started; `0` turns it off.
+    pub start_grace_minutes: u64,
+    /// Minutes one tool command may run before pod mentions it; `0` turns
+    /// it off.
+    pub long_command_minutes: u64,
+    /// pod warns once each time the number of workers holding a pane passes
+    /// this; `0` turns it off.
+    pub live_workers_warn: u64,
     pub ask_timeout_ms: u64,
     /// Acknowledging a `worker_done` releases its worker, and `check --wait`
     /// first releases every acknowledged one (spec 7.4), closing the tab pod
@@ -62,6 +71,9 @@ impl Default for Defaults {
             heartbeat_minutes: 5,
             stall_minutes: 8,
             launch_prompt_wait_ms: 120_000,
+            start_grace_minutes: 3,
+            long_command_minutes: 45,
+            live_workers_warn: 20,
             ask_timeout_ms: 600_000,
             auto_release: true,
         }

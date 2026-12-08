@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::Engine;
 use crate::engine::safe_input::{self, InputOutcome, Patience};
 use crate::engine::waiting::StateLock;
+use crate::engine::{fleet, liveness};
 use crate::error::{PodError, Result};
 use crate::herdr::{AgentInfo, AgentStatus};
 use crate::ids::{DispatchId, RunId, WakeId};
@@ -101,7 +102,8 @@ pub struct TickReport {
     pub attempts: Vec<WakeAttemptRow>,
 }
 
-/// One stall sweep, then one ladder pass for every mailbox of `run` that holds
+/// The health sweeps (workers gone or exited, never started, stalled, and
+/// too many live), then one ladder pass for every mailbox of `run` that holds
 /// unread mail: the Run mailbox and each `dispatch:<id>` with an unread row.
 /// Each goes through
 /// `on_trigger`, so the 60-second rule, the lock, and the ladder count hold,
@@ -114,8 +116,30 @@ pub fn tick(engine: &Engine, run: &RunId, trigger: Trigger) -> Result<TickReport
             attempts: Vec::new(),
         });
     }
-    // A stalled worker's escalation is unread mail for the ladder pass below.
-    crate::engine::stall::sweep(engine, run)?;
+    let agents = liveness::agents(engine);
+    if let Some(agents) = &agents {
+        liveness::release_vanished(engine, agents)?;
+    }
+    let report = tick_run(engine, run, trigger, agents.as_deref())?;
+    // Counted after the sweeps released what is gone.
+    if agents.is_some() {
+        fleet::warn_live_workers(engine, run)?;
+    }
+    Ok(report)
+}
+
+/// One Run's part of a tick, with herdr's agents already read.
+fn tick_run(
+    engine: &Engine,
+    run: &RunId,
+    trigger: Trigger,
+    agents: Option<&[AgentInfo]>,
+) -> Result<TickReport> {
+    // Every escalation stored here is unread mail for the ladder pass below.
+    if let Some(agents) = agents {
+        liveness::end_dead(engine, run, agents)?;
+    }
+    crate::engine::stall::sweep_with(engine, run, agents)?;
     let mailboxes: Vec<String> = engine.store.read(|tx| {
         let mut statement = tx.0.prepare(
             "SELECT DISTINCT mailbox FROM messages
@@ -137,7 +161,8 @@ pub fn tick(engine: &Engine, run: &RunId, trigger: Trigger) -> Result<TickReport
     })
 }
 
-/// `tick` for every Run that has a Dispatch with status `dispatched`.
+/// `tick` for every Run that has a Dispatch with status `dispatched`, with
+/// the parts that span Runs done once.
 pub fn tick_all(engine: &Engine, trigger: Trigger) -> Result<Vec<(RunId, TickReport)>> {
     let runs: Vec<RunId> = engine.store.read(|tx| {
         let mut statement = tx.0.prepare(
@@ -148,9 +173,23 @@ pub fn tick_all(engine: &Engine, trigger: Trigger) -> Result<Vec<(RunId, TickRep
             .collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter().map(|id| RunId::from_str(id)).collect()
     })?;
-    runs.into_iter()
-        .map(|run| tick(engine, &run, trigger).map(|report| (run, report)))
-        .collect()
+    if trigger == Trigger::ReadOnlyCommand {
+        return Ok(Vec::new());
+    }
+    let agents = liveness::agents(engine);
+    if let Some(agents) = &agents {
+        liveness::release_vanished(engine, agents)?;
+    }
+    let reports = runs
+        .into_iter()
+        .map(|run| tick_run(engine, &run, trigger, agents.as_deref()).map(|report| (run, report)))
+        .collect::<Result<Vec<_>>>()?;
+    if agents.is_some()
+        && let Some(run) = fleet::latest_live_run(engine)?
+    {
+        fleet::warn_live_workers(engine, &run)?;
+    }
+    Ok(reports)
 }
 
 /// The mailboxes a mutating command of `run` retries (8.2): every one with

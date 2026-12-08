@@ -477,6 +477,67 @@ fn status_lists_a_worker_with_a_stalled_escalation_as_no_progress() {
     assert_eq!(stalled[0]["nextAction"]["kind"], "worker-read");
 }
 
+/// Each kind of silence pod reports is its own `pod status` reason, the
+/// live workers are counted, and `worker-gc` takes `--include-restored`.
+#[test]
+fn status_names_the_kind_of_silence_and_counts_live_workers() {
+    let env = TestEnv::new();
+    env.pod(Some("term-coord"))
+        .args(["run-create", "--objective", "kinds", "--json"])
+        .assert()
+        .success();
+    let json = |args: &[&str]| -> Value {
+        let output = env
+            .pod(Some("term-coord"))
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let started = json(&[
+        "worker-start",
+        "--spec",
+        "quiet work",
+        "--agent",
+        "codex",
+        "--json",
+    ]);
+    let dispatch = started["dispatchId"].as_str().unwrap().to_owned();
+    let run = started["runId"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(&env.engine.paths.db_path).unwrap();
+    for (number, reason) in ["idle", "hung", "long_command", "not_started"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = (chrono::Utc::now() + chrono::Duration::seconds(30 + number as i64)).to_rfc3339();
+        db.execute(
+            "INSERT INTO messages (id, run_id, mailbox, from_handle, subject, type, priority, payload, read, created_at) VALUES (?1, ?2, ?3, 'pod', 'silence', 'escalation', 'high', ?4, 0, ?5)",
+            (
+                format!("msg_{:012x}", 0x904 + number),
+                &run,
+                format!("run:{run}"),
+                serde_json::json!({"dispatch_id": dispatch, "source": "pod", "reason": reason})
+                    .to_string(),
+                &at,
+            ),
+        )
+        .unwrap();
+        let status = json(&["status", "--json"]);
+        let stalled = status["workers"]["stalled"].as_array().unwrap();
+        assert_eq!(stalled.len(), 1, "{reason}: {stalled:?}");
+        assert_eq!(stalled[0]["reason"], reason);
+    }
+    let status = json(&["status", "--json"]);
+    assert_eq!(status["liveWorkers"]["total"], 1);
+    assert_eq!(status["liveWorkers"]["active"], 1);
+    assert_eq!(status["liveWorkers"]["warnAt"], 20);
+    let swept = json(&["worker-gc", "--include-restored", "--json"]);
+    assert_eq!(swept["restoredClosed"], serde_json::json!([]));
+}
+
 /// A worker whose brief herdr accepted but the transcript never showed is
 /// listed as stalled with reason `brief_unconfirmed`.
 #[test]

@@ -51,6 +51,7 @@ struct State {
     start_failure_screen: Option<String>,
     /// Panes whose agent shows a launch prompt instead of its input line.
     prompting: std::collections::BTreeSet<String>,
+    agent_list_error: Option<String>,
     tab_panes: BTreeMap<String, u32>,
     metadata_error: Option<String>,
     agent_start_session: Option<(Option<String>, Option<std::path::PathBuf>)>,
@@ -101,6 +102,7 @@ impl FakeHerdr {
                 blocked_launch: None,
                 start_failure_screen: None,
                 prompting: std::collections::BTreeSet::new(),
+                agent_list_error: None,
                 tab_panes: BTreeMap::new(),
                 metadata_error: None,
                 agent_start_session: None,
@@ -212,6 +214,32 @@ impl FakeHerdr {
             .entry(info.pane_id.clone())
             .or_insert_with(|| bare_prompt(&info.kind).to_owned());
         state.agents.insert(name.into(), info);
+    }
+
+    /// What `pane_process_info` answers for the pane from now on.
+    pub fn set_process_info(&self, pane_id: &str, info: ProcessInfo) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .process_info
+            .insert(pane_id.into(), Ok(info));
+    }
+
+    /// Every later `agent_list` fails, as an unreachable herdr does.
+    pub fn fail_agent_list(&self, message: &str) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .agent_list_error = Some(message.into());
+    }
+
+    /// The pane is gone, with no close by pod (a crash, or a person).
+    pub fn remove_pane(&self, pane_id: &str) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .panes
+            .remove(pane_id);
     }
 
     /// herdr stops detecting an agent; its pane stays.
@@ -1192,14 +1220,11 @@ impl Herdr for FakeHerdr {
 
     fn agent_list(&self) -> Result<Vec<AgentInfo>> {
         self.record("agent_list".into());
-        Ok(self
-            .state
-            .lock()
-            .expect("fake herdr mutex poisoned")
-            .agents
-            .values()
-            .cloned()
-            .collect())
+        let state = self.state.lock().expect("fake herdr mutex poisoned");
+        if let Some(message) = &state.agent_list_error {
+            return Err(PodError::new(ErrorCode::HerdrUnreachable, message, &[]));
+        }
+        Ok(state.agents.values().cloned().collect())
     }
 
     fn agent_prompt(&self, name: &str, text: &str, wait_ms: Option<u64>) -> Result<PromptOutcome> {

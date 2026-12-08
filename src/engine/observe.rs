@@ -238,7 +238,7 @@ pub fn record_herdr_state(
 
 /// Stores the escalation for a worker that just began waiting on a prompt: the
 /// latest earlier herdr observation of the Dispatch had nothing waiting, the
-/// Dispatch is still active, and pod has no unread escalation for it. Run
+/// Dispatch is still active, and pod has no unread prompt escalation for it. Run
 /// before the new observation is inserted, inside the same transaction, so a
 /// hook and a waiter recording one event store a single message.
 fn begin_prompt_episode(
@@ -272,10 +272,13 @@ fn begin_prompt_episode(
         }
     }
     let mailbox = format!("run:{}", row.run_id);
+    // Only an unread prompt report stands for this one: an unread silence
+    // report says nothing about a person being asked.
     let unread: i64 = tx.0.query_row(
         "SELECT COUNT(*) FROM messages
          WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod' AND read = 0
-           AND json_extract(payload, '$.dispatch_id') = ?2",
+           AND json_extract(payload, '$.dispatch_id') = ?2
+           AND json_extract(payload, '$.reason') IN ('approval','input')",
         (&mailbox, dispatch.as_str()),
         |row| row.get(0),
     )?;
@@ -362,22 +365,49 @@ pub(crate) fn screen_tail(screen: &str) -> String {
         .join("\n")
 }
 
-/// The latest sign of progress the store holds for an active Dispatch: when
-/// it was dispatched, its last heartbeat, the newest message its worker sent
-/// the Run, and the newest observation of it `working`. The stall sweep adds
-/// the transcript's modification time, which `project` has no engine to read.
-pub(crate) fn store_progress_at(
+/// An `escalation` from pod to the Run mailbox, `high` and with no payload.
+pub(crate) fn pod_escalation(
+    now: DateTime<Utc>,
+    run: &RunId,
+    subject: String,
+    body: String,
+) -> messages::MessageRow {
+    messages::MessageRow {
+        sequence: None,
+        id: MessageId::new(),
+        run_id: run.clone(),
+        mailbox: format!("run:{run}"),
+        from_handle: "pod".into(),
+        subject,
+        body: Some(body),
+        r#type: "escalation".into(),
+        priority: "high".into(),
+        thread_id: None,
+        payload: None,
+        read: false,
+        created_at: now,
+        delivered_at: None,
+        sender_terminal_id: None,
+        rejected_reason: None,
+        evidence: None,
+        recommendation: None,
+    }
+}
+
+/// When the Dispatch started, or the newest message its worker sent since.
+/// A heartbeat is no progress (a background loop kept a hung worker looking
+/// alive for 40 minutes), and neither is a message pod refused.
+pub(crate) fn message_progress_at(
     tx: &Tx<'_>,
     row: &dispatches::DispatchRow,
 ) -> Result<DateTime<Utc>> {
     let mut latest = row.dispatched_at.unwrap_or(row.created_at);
-    if let Some(heartbeat) = row.last_heartbeat_at {
-        latest = latest.max(heartbeat);
-    }
     if let Some(handle) = &row.assignee_handle {
         let sent: Option<String> =
             tx.0.query_row(
-                "SELECT created_at FROM messages WHERE run_id = ?1 AND from_handle = ?2
+                "SELECT created_at FROM messages
+                 WHERE run_id = ?1 AND from_handle = ?2 AND type != 'heartbeat'
+                   AND rejected_reason IS NULL
                  ORDER BY created_at DESC, sequence DESC LIMIT 1",
                 (row.run_id.as_str(), handle),
                 |found| found.get(0),
@@ -387,39 +417,118 @@ pub(crate) fn store_progress_at(
             latest = latest.max(parse_time(&sent)?);
         }
     }
+    Ok(latest)
+}
+
+/// The newest observation of the Dispatch `working`.
+pub(crate) fn working_seen_at(tx: &Tx<'_>, dispatch: &DispatchId) -> Result<Option<DateTime<Utc>>> {
     let working: Option<String> =
         tx.0.query_row(
             "SELECT observed_at FROM observations
              WHERE dispatch_id = ?1 AND activity = 'working'
              ORDER BY observed_at DESC, rowid DESC LIMIT 1",
-            [row.id.as_str()],
+            [dispatch.as_str()],
             |found| found.get(0),
         )
         .optional()?;
-    if let Some(working) = working {
-        latest = latest.max(parse_time(&working)?);
-    }
-    Ok(latest)
+    working.map(|working| parse_time(&working)).transpose()
 }
 
-/// When pod last stored a `stalled` escalation for the Dispatch.
-pub(crate) fn stalled_escalation_at(
-    tx: &Tx<'_>,
-    run: &RunId,
-    dispatch: &DispatchId,
-) -> Result<Option<DateTime<Utc>>> {
-    let created: Option<String> =
+/// Whether the worker sent anything, a heartbeat included, since it was
+/// dispatched: proof that its agent started and read the brief.
+pub(crate) fn spoke_since_dispatch(tx: &Tx<'_>, row: &dispatches::DispatchRow) -> Result<bool> {
+    let from = row.dispatched_at.unwrap_or(row.created_at);
+    if row.last_heartbeat_at.is_some_and(|at| at >= from) {
+        return Ok(true);
+    }
+    let Some(handle) = &row.assignee_handle else {
+        return Ok(false);
+    };
+    let sent: Option<String> =
         tx.0.query_row(
-            "SELECT created_at FROM messages
-             WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod'
-               AND json_extract(payload, '$.dispatch_id') = ?2
-               AND json_extract(payload, '$.reason') = 'stalled'
-             ORDER BY sequence DESC LIMIT 1",
-            (format!("run:{run}"), dispatch.as_str()),
+            "SELECT created_at FROM messages WHERE run_id = ?1 AND from_handle = ?2
+             ORDER BY created_at DESC, sequence DESC LIMIT 1",
+            (row.run_id.as_str(), handle),
             |found| found.get(0),
         )
         .optional()?;
-    created.map(|created| parse_time(&created)).transpose()
+    Ok(sent.map(|sent| parse_time(&sent)).transpose()? >= Some(from))
+}
+
+/// Whether the worker's latest message to the Run since it was dispatched is
+/// one pod refused. pod reports the refusal itself, and a worker whose
+/// `worker_done` was refused has finished, so its silence is no stall.
+pub(crate) fn last_message_refused(tx: &Tx<'_>, row: &dispatches::DispatchRow) -> Result<bool> {
+    let Some(handle) = &row.assignee_handle else {
+        return Ok(false);
+    };
+    let latest: Option<(String, bool)> =
+        tx.0.query_row(
+            "SELECT created_at, rejected_reason IS NOT NULL FROM messages
+             WHERE mailbox = ?1 AND from_handle = ?2
+             ORDER BY sequence DESC LIMIT 1",
+            (format!("run:{}", row.run_id), handle),
+            |found| Ok((found.get(0)?, found.get(1)?)),
+        )
+        .optional()?;
+    let Some((at, refused)) = latest else {
+        return Ok(false);
+    };
+    Ok(refused && parse_time(&at)? >= row.dispatched_at.unwrap_or(row.created_at))
+}
+
+/// The event the stall sweep appends when a reported worker writes to its
+/// transcript again, which `project` has no engine to read.
+pub(crate) const PROGRESS_RESUMED: &str = "dispatch.progress_resumed";
+
+/// A silence pod reported and the worker has not since ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Report {
+    /// `not_started`, `idle`, `long_command`, `hung`, or `stalled`.
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
+/// The newest silence report of the Dispatch, until the worker shows
+/// progress after it: a message other than a heartbeat, a transcript write
+/// the sweep saw, or, for a report of a worker not in a turn, being seen
+/// `working`.
+pub fn open_report(tx: &Tx<'_>, row: &dispatches::DispatchRow) -> Result<Option<Report>> {
+    let found: Option<(String, String)> =
+        tx.0.query_row(
+            "SELECT json_extract(payload, '$.reason'), created_at FROM messages
+             WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod'
+               AND json_extract(payload, '$.dispatch_id') = ?2
+               AND json_extract(payload, '$.reason')
+                   IN ('not_started','idle','long_command','hung','stalled')
+             ORDER BY sequence DESC LIMIT 1",
+            (format!("run:{}", row.run_id), row.id.as_str()),
+            |found| Ok((found.get(0)?, found.get(1)?)),
+        )
+        .optional()?;
+    let Some((reason, at)) = found else {
+        return Ok(None);
+    };
+    let at = parse_time(&at)?;
+    // A hung or long-running worker is `working` all along.
+    let turn_is_progress = matches!(reason.as_str(), "not_started" | "idle" | "stalled");
+    if message_progress_at(tx, row)? >= at
+        || turn_is_progress && working_seen_at(tx, &row.id)?.is_some_and(|seen| seen > at)
+    {
+        return Ok(None);
+    }
+    let resumed: Option<String> =
+        tx.0.query_row(
+            "SELECT at FROM events WHERE run_id = ?1 AND dispatch_id = ?2 AND type = ?3
+             ORDER BY sequence DESC LIMIT 1",
+            (row.run_id.as_str(), row.id.as_str(), PROGRESS_RESUMED),
+            |found| found.get(0),
+        )
+        .optional()?;
+    if resumed.map(|resumed| parse_time(&resumed)).transpose()? > Some(at) {
+        return Ok(None);
+    }
+    Ok(Some(Report { reason, at }))
 }
 
 pub fn project(tx: &Tx<'_>, now: DateTime<Utc>, dispatch: &DispatchId) -> Result<Projection> {
@@ -489,14 +598,12 @@ pub fn project(tx: &Tx<'_>, now: DateTime<Utc>, dispatch: &DispatchId) -> Result
     if outcome == "active" && now.signed_duration_since(freshness) > Duration::minutes(10) {
         categories.push("stale".into());
     }
-    // A stall pod reported stays until the worker shows progress after the
+    // A silence pod reported stays until the worker shows progress after the
     // report; a missed heartbeat while the transcript moves is only `stale`.
+    // A long command is progress, so it asks for nothing.
     let stalled = outcome == "active"
         && liveness != "exited"
-        && match stalled_escalation_at(tx, &dispatch_row.run_id, dispatch)? {
-            Some(reported) => reported > store_progress_at(tx, &dispatch_row)?,
-            None => false,
-        };
+        && open_report(tx, &dispatch_row)?.is_some_and(|report| report.reason != "long_command");
     if stalled {
         categories.push("stalled".into());
         requires_action = true;
@@ -638,7 +745,7 @@ fn unanswered(
         .map(|(_, action)| action))
 }
 
-fn parse_time(value: &str) -> Result<DateTime<Utc>> {
+pub(crate) fn parse_time(value: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|error| PodError::store(format!("invalid message timestamp: {error}")))

@@ -46,6 +46,8 @@ impl TestEnv {
         engine.tick_interval = std::time::Duration::from_millis(200);
         engine.ready_wait = std::time::Duration::from_millis(100);
         engine.brief_proof_wait = std::time::Duration::from_millis(200);
+        // The machine's own processes never decide a test.
+        engine.processes = Box::new(NoProcesses);
         Self {
             engine,
             herdr,
@@ -70,6 +72,7 @@ impl TestEnv {
         engine.tick_interval = self.engine.tick_interval;
         engine.ready_wait = self.engine.ready_wait;
         engine.brief_proof_wait = self.engine.brief_proof_wait;
+        engine.processes = Box::new(NoProcesses);
         engine
     }
 
@@ -147,6 +150,15 @@ pub fn with_fake_agent(
 impl Default for TestEnv {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// An empty process table.
+pub struct NoProcesses;
+
+impl pod::engine::processes::ProcessTable for NoProcesses {
+    fn list(&self) -> pod::error::Result<Vec<pod::engine::processes::ProcessEntry>> {
+        Ok(Vec::new())
     }
 }
 

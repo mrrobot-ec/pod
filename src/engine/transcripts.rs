@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
 use crate::error::Result;
+use crate::herdr::AgentInfo;
 use crate::ids::DispatchId;
 use crate::store::rows::{
     dispatches, runs,
@@ -50,6 +51,66 @@ pub fn locate_for_worker(
     Ok(locate_with_reason(engine, dispatch, kind, released, warnings)?.ok())
 }
 
+/// The modification time of the worker's located transcript. Proof of
+/// session comes from `agents`, herdr's list the caller already holds, so a
+/// sweep asks herdr once for all its workers.
+pub fn modified_at(
+    engine: &Engine,
+    dispatch: &DispatchId,
+    kind: Option<&str>,
+    released: bool,
+    agents: &[AgentInfo],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let (_, path) = locate_among(engine, dispatch, kind, released, agents)?;
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(modified.into())
+}
+
+/// Whether the unreleased worker's transcript holds a user turn containing
+/// `needle`, looked at once.
+pub fn shows_user_text(
+    engine: &Engine,
+    dispatch: &DispatchId,
+    kind: Option<&str>,
+    needle: &str,
+    agents: &[AgentInfo],
+) -> bool {
+    locate_among(engine, dispatch, kind, false, agents)
+        .is_some_and(|(reader, path)| user_text_in(reader.as_ref(), &path, needle))
+}
+
+/// `locate_for_worker` against a list of agents already read.
+pub fn locate_among(
+    engine: &Engine,
+    dispatch: &DispatchId,
+    kind: Option<&str>,
+    released: bool,
+    agents: &[AgentInfo],
+) -> Option<Located> {
+    let (worker, cwd) = worker_and_cwd(engine, dispatch).ok().flatten()?;
+    let live = if released {
+        None
+    } else {
+        proof_among(&worker, agents)
+    };
+    locate(kind, &cwd, &worker, live).ok()
+}
+
+/// The worker's row and the folder its agent works in.
+fn worker_and_cwd(engine: &Engine, dispatch: &DispatchId) -> Result<Option<(WorkerRow, PathBuf)>> {
+    engine.store.read(|tx| {
+        let Some(row) = dispatches::get(tx, dispatch)? else {
+            return Ok(None);
+        };
+        let Some(worker) = workers::get(tx, dispatch)? else {
+            return Ok(None);
+        };
+        let home = runs::get(tx, &row.run_id)?.map(|run| run.home_cwd);
+        let cwd = worker.worktree_path.clone().or(home).unwrap_or_default();
+        Ok(Some((worker, PathBuf::from(cwd))))
+    })
+}
+
 /// `locate_for_worker`, keeping why nothing was found: the inner `Err` is
 /// `worker-read`'s `fallbackReason`. Proof of session, in the order of spec
 /// section 11; herdr is asked only while the worker is unreleased.
@@ -60,36 +121,23 @@ pub fn locate_with_reason(
     released: bool,
     warnings: &mut Vec<String>,
 ) -> Result<std::result::Result<Located, &'static str>> {
-    let Some((worker, cwd)) = engine.store.read(|tx| {
-        let Some(row) = dispatches::get(tx, dispatch)? else {
-            return Ok(None);
-        };
-        let Some(worker) = workers::get(tx, dispatch)? else {
-            return Ok(None);
-        };
-        let home = runs::get(tx, &row.run_id)?.map(|run| run.home_cwd);
-        let cwd = worker.worktree_path.clone().or(home).unwrap_or_default();
-        Ok(Some((worker, PathBuf::from(cwd))))
-    })?
-    else {
+    let Some((worker, cwd)) = worker_and_cwd(engine, dispatch)? else {
         return Ok(Err("session_unproven"));
     };
-    Ok(locate(engine, kind, &cwd, &worker, released, warnings))
-}
-
-fn locate(
-    engine: &Engine,
-    kind: Option<&str>,
-    cwd: &Path,
-    worker: &WorkerRow,
-    released: bool,
-    warnings: &mut Vec<String>,
-) -> std::result::Result<Located, &'static str> {
     let live = if released {
         None
     } else {
-        herdr_proof(engine, worker, warnings)
+        herdr_proof(engine, &worker, warnings)
     };
+    Ok(locate(kind, &cwd, &worker, live))
+}
+
+fn locate(
+    kind: Option<&str>,
+    cwd: &Path,
+    worker: &WorkerRow,
+    live: Option<Proof>,
+) -> std::result::Result<Located, &'static str> {
     let proof = live.or_else(|| stored_proof(worker));
     let proof = proof.ok_or("session_unproven")?;
     let reader = kind
@@ -122,7 +170,7 @@ fn stored_proof(worker: &WorkerRow) -> Option<Proof> {
 }
 
 fn herdr_proof(engine: &Engine, worker: &WorkerRow, warnings: &mut Vec<String>) -> Option<Proof> {
-    let pane = worker.pane_id.as_deref()?;
+    worker.pane_id.as_deref()?;
     let agents = match engine.herdr.agent_list() {
         Ok(agents) => agents,
         Err(error) => {
@@ -133,14 +181,20 @@ fn herdr_proof(engine: &Engine, worker: &WorkerRow, warnings: &mut Vec<String>) 
             return None;
         }
     };
-    let agent = agents.into_iter().find(|agent| agent.pane_id == pane)?;
+    proof_among(worker, &agents)
+}
+
+/// herdr's report of the session in the worker's pane.
+fn proof_among(worker: &WorkerRow, agents: &[AgentInfo]) -> Option<Proof> {
+    let pane = worker.pane_id.as_deref()?;
+    let agent = agents.iter().find(|agent| agent.pane_id == pane)?;
     if agent.session_id.is_none() && agent.session_path.is_none() {
         return None;
     }
     Some(Proof {
-        session_id: agent.session_id.unwrap_or_default(),
-        session_path: agent.session_path,
-        kind: Some(agent.kind),
+        session_id: agent.session_id.clone().unwrap_or_default(),
+        session_path: agent.session_path.clone(),
+        kind: Some(agent.kind.clone()),
     })
 }
 

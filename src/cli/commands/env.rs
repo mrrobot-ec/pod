@@ -139,14 +139,52 @@ struct StatusReport<'a> {
     run: Option<serde_json::Value>,
     /// The bound Run's workers by terminal state, and the ones that look
     /// stalled: `blocked_on_prompt` (a live agent waiting on a person),
-    /// `no_progress` (pod reported a stall: no heartbeat, message, activity or
-    /// transcript write for `stall_minutes`), `brief_unconfirmed` (herdr took the
-    /// brief but the transcript never showed it), `stale` (no heartbeat, activity,
-    /// or message for 10 minutes) or idle at
-    /// a prompt with an open Dispatch. Absent without a bound
-    /// Run or when herdr cannot be asked.
+    /// `not_started`, `idle`, `hung`, `long_command`, `no_progress` (the
+    /// silence pod reported, see `engine::stall`), `brief_unconfirmed` (herdr
+    /// took the brief but the transcript never showed it), `stale` (no
+    /// heartbeat for 10 minutes) or idle at a prompt with an open Dispatch.
+    /// Absent without a bound Run or when herdr cannot be asked.
     #[serde(skip_serializing_if = "Option::is_none")]
     workers: Option<serde_json::Value>,
+    /// The workers of every Run that still hold a pane, and the number
+    /// (`live_workers_warn`) pod warns above.
+    #[serde(rename = "liveWorkers", skip_serializing_if = "Option::is_none")]
+    live_workers: Option<serde_json::Value>,
+    /// Agents herdr runs with the session of an ended worker.
+    #[serde(rename = "restoredOrphans", skip_serializing_if = "Vec::is_empty")]
+    restored_orphans: Vec<serde_json::Value>,
+}
+
+/// Best effort: how many workers of every Run hold a pane.
+fn live_summary(ctx: &Ctx, paths: &crate::paths::Paths, store: &Store) -> Option<Value> {
+    let warn_at = ctx.config(paths).ok()?.defaults.live_workers_warn;
+    let counts = store.read(crate::engine::fleet::live_workers).ok()?;
+    let mut value = serde_json::to_value(counts).ok()?;
+    value["warnAt"] = warn_at.into();
+    Some(value)
+}
+
+/// Best effort: nothing is listed when herdr cannot be asked.
+fn orphan_summary(herdr: &dyn crate::herdr::Herdr, store: &Store) -> Vec<Value> {
+    let Ok(agents) = herdr.agent_list() else {
+        return Vec::new();
+    };
+    crate::engine::fleet::restored_orphans(store, &agents)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|orphan| {
+            let argv = [
+                "pod",
+                "worker-gc",
+                "--run",
+                orphan.run_id.as_str(),
+                "--include-restored",
+            ];
+            let mut value = serde_json::json!(orphan);
+            value["nextAction"] = serde_json::json!({"kind": "worker-gc", "argv": argv});
+            value
+        })
+        .collect()
 }
 
 /// Best effort: the bound Run's workers, projected as `worker-list` does.
@@ -179,10 +217,28 @@ fn workers_summary(ctx: &Ctx, run: &crate::ids::RunId) -> Option<serde_json::Val
                 view.projection.liveness == "live" && view.projection.needs_input.count > 0;
             let idle_with_open_dispatch = view.dispatch.status == "dispatched"
                 && view.projection.activity == "idle_at_prompt";
+            let report = (view.projection.outcome == "active")
+                .then(|| {
+                    engine
+                        .store
+                        .read(|tx| crate::engine::observe::open_report(tx, &view.dispatch))
+                        .ok()
+                        .flatten()
+                })
+                .flatten()
+                .map(|report| report.reason);
             let reason = if blocked_on_prompt {
                 "blocked_on_prompt"
+            } else if report.as_deref() == Some("not_started") {
+                "not_started"
             } else if brief_unconfirmed {
                 "brief_unconfirmed"
+            } else if report.as_deref() == Some("idle") {
+                "idle"
+            } else if report.as_deref() == Some("hung") {
+                "hung"
+            } else if report.as_deref() == Some("long_command") {
+                "long_command"
             } else if no_progress {
                 "no_progress"
             } else if stale {
@@ -376,9 +432,13 @@ pub fn status(ctx: &Ctx) -> Result<()> {
         .transpose()?
         .flatten();
     let workers = bound.as_ref().and_then(|run| workers_summary(ctx, &run.id));
+    let live_workers = live_summary(ctx, &paths, &store);
+    let restored_orphans = orphan_summary(herdr.as_ref(), &store);
     let report = StatusReport {
         version: env!("CARGO_PKG_VERSION"),
         workers,
+        live_workers,
+        restored_orphans,
         session: &paths.session,
         state_dir: &paths.state_dir,
         paths: StatusPaths {

@@ -2633,6 +2633,9 @@ pub struct GcReceipt {
     pub run_id: RunId,
     pub released: Vec<WorkerReceipt>,
     pub kept: Vec<GcKept>,
+    /// The panes `--include-restored` closed.
+    #[serde(default)]
+    pub restored_closed: Vec<super::fleet::RestoredOrphan>,
 }
 
 /// A worker `worker-gc` left as it was, and why.
@@ -2713,6 +2716,7 @@ pub fn gc(
         run_id,
         released,
         kept,
+        restored_closed: Vec::new(),
     })
 }
 
@@ -2896,7 +2900,7 @@ fn opened_workspaces_of(worker: &workers::WorkerRow) -> Vec<String> {
 /// repository is open; that goes to `left` as `workspace_group_open:<id>`
 /// and a later release of the Run retries it. Any other refusal is a
 /// warning, never a failed release.
-fn close_opened_workspaces(
+pub(crate) fn close_opened_workspaces(
     engine: &Engine,
     run: &RunId,
     worker: &workers::WorkerRow,

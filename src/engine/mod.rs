@@ -7,15 +7,18 @@ use crate::paths::Paths;
 use crate::store::Store;
 
 pub mod deliveries;
+pub mod fleet;
 pub mod gates;
 pub mod groups;
 pub mod lifecycle;
 pub mod limits;
+pub mod liveness;
 pub mod messages;
 pub(crate) mod notices;
 pub mod observe;
 pub mod placement;
 pub mod preamble;
+pub mod processes;
 pub mod questions;
 pub mod receipts;
 pub mod reconcile;
@@ -35,6 +38,8 @@ pub struct Engine {
     pub config: Config,
     pub paths: Paths,
     pub caller: Option<Caller>,
+    /// The process table the stall sweep finds tool commands in.
+    pub processes: Box<dyn processes::ProcessTable>,
     /// How long a worker's prompt must stay idle and unchanged before pod
     /// pastes into it (`POD_INPUT_SETTLE_MS`, default 3000; tests use 0).
     pub input_settle: std::time::Duration,
@@ -86,6 +91,7 @@ impl Engine {
             config,
             paths,
             caller,
+            processes: Box::new(processes::SystemProcesses),
             input_settle: input_settle_from_env(),
             tick_interval: std::time::Duration::from_secs(60),
             ready_wait: std::time::Duration::from_millis(safe_input::READY_WAIT_MS),

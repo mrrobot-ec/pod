@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use pod::Clock;
 use pod::engine::observe::{self, Projection};
 use pod::engine::{stall, waiting};
-use pod::herdr::AgentStatus;
+use pod::herdr::{AgentInfo, AgentStatus};
 use pod::ids::{DispatchId, RunId};
 use pod::store::rows::messages;
 use support::TestEnv;
@@ -29,6 +29,9 @@ fn advance_minutes(env: &TestEnv, minutes: u64) {
 /// A Run with one dispatched worker (`worker`, a Claude agent in pane
 /// `PANE`) that was dispatched at the clock's current time.
 fn seed(env: &mut TestEnv) -> DispatchId {
+    // These seeds have no transcript unless a test gives one; the check for
+    // a worker that never started has its own tests.
+    env.engine.config.defaults.start_grace_minutes = 0;
     env.as_caller("term-coordinator", std::process::id());
     let at = now(env).to_rfc3339();
     env.engine.store.tx(|tx| {
@@ -38,6 +41,7 @@ fn seed(env: &mut TestEnv) -> DispatchId {
         tx.0.execute("INSERT INTO workers (dispatch_id, state, terminal_state, pane_id, owns_pane, created_at, updated_at) VALUES (?1, 'ready', 'active', ?2, 1, ?3, ?3)", (DISPATCH, PANE, &at))?;
         Ok(())
     }).unwrap();
+    env.herdr.add_pane(PANE, "term-stall-worker", "ws_fake");
     env.herdr.set_screen(
         PANE,
         "claude> waiting for the test\n\n  2 shells still running\n",
@@ -45,7 +49,22 @@ fn seed(env: &mut TestEnv) -> DispatchId {
     DispatchId::from_str(DISPATCH).unwrap()
 }
 
+/// herdr reports the agent with `status`, and a hook records it.
 fn observe_state(env: &TestEnv, dispatch: &DispatchId, status: AgentStatus, needs: &[String]) {
+    env.herdr.set_agent(
+        "worker",
+        AgentInfo {
+            name: "worker".into(),
+            kind: "claude".into(),
+            pane_id: PANE.into(),
+            pid: 4242,
+            status: status.clone(),
+            session_id: None,
+            session_path: None,
+            needs_input: needs.to_vec(),
+            observed_at: Utc::now(),
+        },
+    );
     env.engine
         .store
         .tx(|tx| {
@@ -89,7 +108,16 @@ fn project(env: &TestEnv, dispatch: &DispatchId) -> Projection {
         .unwrap()
 }
 
-/// The stalled escalations in the order they were stored.
+/// A message other than a heartbeat from the worker, now.
+fn message(env: &TestEnv, id: &str) {
+    let at = now(env).to_rfc3339();
+    env.engine.store.tx(|tx| {
+        tx.0.execute("INSERT INTO messages (id, run_id, mailbox, from_handle, subject, type, priority, read, created_at) VALUES (?1, ?2, ?3, 'worker', 'status', 'status', 'normal', 0, ?4)", (id, RUN, format!("run:{RUN}"), &at))?;
+        Ok(())
+    }).unwrap();
+}
+
+/// The stall escalations in the order they were stored.
 fn stalled_escalations(env: &TestEnv) -> Vec<messages::MessageRow> {
     let mut rows: Vec<messages::MessageRow> = env
         .engine
@@ -100,7 +128,10 @@ fn stalled_escalations(env: &TestEnv) -> Vec<messages::MessageRow> {
         .filter(|row| {
             row.r#type == "escalation"
                 && row.from_handle == "pod"
-                && row.payload.as_ref().and_then(|p| p["reason"].as_str()) == Some("stalled")
+                && matches!(
+                    row.payload.as_ref().and_then(|p| p["reason"].as_str()),
+                    Some("stalled" | "idle" | "hung")
+                )
         })
         .collect();
     rows.sort_by_key(|row| row.sequence);
@@ -136,7 +167,7 @@ fn attach(env: &TestEnv, path: &Path) {
 }
 
 #[test]
-fn an_idle_worker_gets_one_stalled_escalation_per_episode() {
+fn an_idle_worker_gets_one_idle_escalation_per_episode() {
     let mut env = TestEnv::new();
     let dispatch = seed(&mut env);
     let started = now(&env);
@@ -153,7 +184,10 @@ fn an_idle_worker_gets_one_stalled_escalation_per_episode() {
     let message = &escalations[0];
     assert_eq!(message.mailbox, format!("run:{RUN}"));
     assert_eq!(message.priority, "high");
-    assert_eq!(message.subject, "Stalled: worker (9 min without progress)");
+    assert_eq!(
+        message.subject,
+        "Idle: worker (9 min at its prompt, dispatch open)"
+    );
     assert_eq!(
         message.evidence.as_deref(),
         Some(format!("pane:{PANE}").as_str())
@@ -162,7 +196,7 @@ fn an_idle_worker_gets_one_stalled_escalation_per_episode() {
     assert_eq!(payload["dispatch_id"], DISPATCH);
     assert_eq!(payload["task_id"], TASK);
     assert_eq!(payload["source"], "pod");
-    assert_eq!(payload["reason"], "stalled");
+    assert_eq!(payload["reason"], "idle");
     assert_eq!(payload["minutes"], 9);
     assert_eq!(payload["activity"], "idle_at_prompt");
     assert_eq!(
@@ -207,6 +241,7 @@ fn progress_ends_the_episode_and_a_later_stall_is_a_new_one() {
 
     advance_minutes(&env, 1);
     heartbeat(&env);
+    message(&env, "msg_000000000903");
     let projection = project(&env, &dispatch);
     assert!(!projection.attention.categories.contains(&"stalled".into()));
     assert!(!projection.attention.requires_action);
@@ -240,11 +275,7 @@ fn a_message_from_the_worker_is_progress() {
     let dispatch = seed(&mut env);
     observe_state(&env, &dispatch, AgentStatus::Idle, &[]);
     advance_minutes(&env, 5);
-    let at = now(&env).to_rfc3339();
-    env.engine.store.tx(|tx| {
-        tx.0.execute("INSERT INTO messages (id, run_id, mailbox, from_handle, subject, type, priority, read, created_at) VALUES ('msg_000000000902', ?1, ?2, 'worker', 'status', 'status', 'normal', 0, ?3)", (RUN, format!("run:{RUN}"), &at))?;
-        Ok(())
-    }).unwrap();
+    message(&env, "msg_000000000902");
     advance_minutes(&env, 5);
     assert_eq!(sweep(&env), 0);
     advance_minutes(&env, 4);
@@ -258,7 +289,7 @@ fn a_message_from_the_worker_is_progress() {
 }
 
 #[test]
-fn a_working_worker_is_stalled_only_when_its_transcript_is_old() {
+fn a_working_worker_is_hung_only_when_its_transcript_is_old() {
     // A transcript last written 9 minutes ago.
     let mut env = TestEnv::new();
     let dispatch = seed(&mut env);
@@ -268,6 +299,7 @@ fn a_working_worker_is_stalled_only_when_its_transcript_is_old() {
     assert_eq!(sweep(&env), 1);
     let escalations = stalled_escalations(&env);
     let payload = escalations[0].payload.as_ref().unwrap();
+    assert_eq!(payload["reason"], "hung");
     assert_eq!(payload["activity"], "working");
     assert_eq!(payload["minutes"], 9);
     assert!(payload["transcript_at"].is_string());
@@ -361,5 +393,17 @@ fn a_wait_on_escalations_returns_the_stalled_message() {
     assert_eq!(delivery.messages.len(), 1);
     let message = &delivery.messages[0];
     assert_eq!(message.from_handle, "pod");
+    assert_eq!(message.payload.as_ref().unwrap()["reason"], "idle");
+}
+
+#[test]
+fn an_agent_herdr_cannot_classify_keeps_the_stalled_wording() {
+    let mut env = TestEnv::new();
+    let dispatch = seed(&mut env);
+    observe_state(&env, &dispatch, AgentStatus::Unknown, &[]);
+    advance_minutes(&env, 9);
+    assert_eq!(sweep(&env), 1);
+    let message = &stalled_escalations(&env)[0];
+    assert_eq!(message.subject, "Stalled: worker (9 min without progress)");
     assert_eq!(message.payload.as_ref().unwrap()["reason"], "stalled");
 }

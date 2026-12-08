@@ -6,22 +6,6 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
-- Every command spun a CPU core for seconds on an old store, because the queries it runs read whole tables. Store version 4 adds indexes for them, and the board and the stall sweep no longer load a worker's whole observation history. On a 125 MB store one tick went from over 6 s to under 0.3 s (seen live 2026-11-14). The first command after the upgrade adds the indexes once. Older builds then refuse the store, as after any migration.
-- `inbox` cut bodies to 200 characters without saying so. A cut row now carries `bodyTruncated` and `bodyChars`, and without `--json` ends with the command that prints the rest.
-- `worker-read --source screen` was refused, which left a caller that parses stdout with nothing. `screen` now means `terminal`.
-- A worker's `check` marked messages read even when its output could not be written (a closed pipe). They now stay unread.
-- Workers whose recorded agent pid had exited (a shell start-up job herdr reported right after `agent.start`) had every heartbeat and `worker_done` refused with `worker_identity_changed`. pod now re-anchors such a worker to the agent process in its own pane, still refusing another live process or another agent session, and `worker-start` reads the pid again once the agent has taken its brief.
-- An identity or fencing refusal reaches the coordinator as an `escalation` from `pod` (`Refused report from <handle>: <code>`), at most one per Dispatch and code per hour. Before, it was only a `status` that looked like the worker's last heartbeat.
-- `run-use` no longer replaces `coordinator_handle` with the new terminal ID, so a restarted coordinator's messages carry the handle the workers' briefs name.
-- Every "no Run is bound to this terminal" error names `pod run-use --id <run_id>` with up to three Runs that have live workers.
-- An answer `ask` returned is marked read, so it does not count as unread mail.
-- An ended worker is no longer nudged about its mailbox.
-- A Codex update menu or other launch prompt no longer fails the Dispatch at once.
-- The `Blocked on a prompt` escalation no longer has empty screen lines for a menu drawn at the top of a tall pane.
-- Codex's splash animation is no longer read as a person typing.
-- A shell question that ate the first letter of the launch command; the failure now says `agent command not found`.
-- `--worktree path:` to a folder that is not a Git repository works again with herdr 0.9.4.
-
 ### Changed
 
 - `send` to a Dispatch that has ended (by `dispatch:<id>` or handle) is refused with the new code `dispatch_settled` instead of storing mail nobody reads. A finished worker's own `send` and `ask` say when its Dispatch settled.
@@ -43,6 +27,10 @@ All notable changes to this project are documented in this file. The format is b
 - `[defaults] launch_prompt_wait_ms` (default 120000): a launch that stops at a prompt is waited for, and the brief is typed once a person answers.
 - `--allow-shared-worktree` on `worker-start`, and the `worktree_busy` error for a second active worker in one worktree.
 - Every failed start stores a reason and a `Launch failed: <handle> ...` escalation.
+- `Not started` escalation after `start_grace_minutes` (new, default 3) or an unconfirmed brief.
+- The single stall report is split into `Idle`, `Hung`, `Long command` (after `long_command_minutes`, new, default 45), and `Stalled`, each with its own `payload.reason` and `pod status` reason.
+- `Many live workers` escalation above `live_workers_warn` (new, default 20), and `liveWorkers` in `pod status`.
+- `restoredOrphans` in `pod status` and `worker-gc --include-restored` for agent sessions herdr restored after their worker ended.
 
 ## [0.2.11] - 2026-10-28
 

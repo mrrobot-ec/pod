@@ -35,7 +35,7 @@ Notes:
 - T7 also fires the promotions of T3 for each dependant.
 - T8 to T10 follow spec section 7.5: a `worker_done --outcome failed` counts toward `failure_count` like any failed Dispatch, so below 3 the Task returns to `ready` (T9) and at 3 the Dispatch is `circuit_broken` and the Task `failed` (T10). The exception is `--reason denied` or `canceled`, which fail the Task directly (T8), leave the Dispatch `failed`, and do not increment `failure_count`.
 - T13 and T19 follow spec section 9: `gate-resolve` returns the Task to `ready` only when every dependency is `completed`, otherwise to `pending`, where T3 promotes it as usual. A gate never bypasses the dependency rule.
-- A herdr restart causes no Task transition: missing panes become `exited`, never `failed` (spec section 13).
+- The `startup` hook after a herdr restart causes no Task transition: it records missing panes as `exited` (spec section 13). The next tick ends a Dispatch whose pane is still gone (D10), which fires T9 or T10.
 
 ```text
  (none) ─T2─▶ pending ─T3─▶ ready ◀─(none) T1
@@ -65,7 +65,10 @@ The last column is the `termination_reason` stored on the Dispatch when it ends 
 | D6 | `dispatched` | `gate-create` completes it | `completed` | none; a gate is the coordinator's act, not a worker report |
 | D7 | `dispatched` | accepted `worker_done --outcome failed` with `denied` or `canceled` (T8, no count increment), or another reason while the incremented count is below 3 (T9) | `failed` | the explicit `--reason` (required); `blocked_on`, `handed_off`, `superseded` also store the target |
 | D8 | `dispatched` | `worker-stop` or `worker-abandon` fences it, cumulative `failure_count` below 3 (fencing counts as a failure) | `failed` | `canceled` |
-| D9 | `dispatched`, `pending` | a counted failure takes cumulative `failure_count` to 3; excludes reported `denied`/`canceled` | `circuit_broken` | keeps whatever the failing ending (D3, D4, D7, or D8) recorded |
+| D9 | `dispatched`, `pending` | a counted failure takes cumulative `failure_count` to 3; excludes reported `denied`/`canceled` | `circuit_broken` | keeps whatever the failing ending (D3, D4, D7, D8, or D10) recorded |
+| D10 | `dispatched` | a tick finds the worker dead: its pane is gone, or its agent process ended (counts toward the breaker) | `failed` | none; `last_failure` says `worker gone: pane <id> closed` or that the agent ended |
+
+D10 is what the tick does (`pod usage --tick`, `check --wait`, `ask`, mutating commands, idle hooks). A pane herdr no longer has ends the Dispatch at once and pod stores the `escalation` `Worker gone: <handle> (pane closed)`. An agent that ended while its pane lives needs two ticks at least 30 s apart that find no agent and the shell in front, for an agent pod had seen present; the subject is `Worker exited: <handle> (agent process ended)`. Dispatches with no progress for more than 24 hours that are found dead are ended with one summary, `Closed N abandoned dispatches: ...`. Nothing is ended while herdr does not answer. Pending questions of the Dispatch are closed (Q3).
 
 A `worker_done --outcome failed` without a reason, or a targeted reason with no target, is refused before D5 or D7 (`closure_reason_required`, `closure_target_required`); the Dispatch stays `dispatched`. A target that pod cannot find in the Run is accepted with a `warnings` entry and the ending proceeds. Success without a reason defaults to `no_follow_on`; all seven reasons are valid with either outcome. Rejections are stored as high-priority `status` messages. Stop/abandon on an accepted ending do not replace its closure reason. An ended Dispatch takes no new mail (`dispatch_settled`) and is not nudged; mail unread at `worker_done` is reported to the coordinator.
 
@@ -98,6 +101,7 @@ A `worker_done --outcome failed` without a reason, or a targeted reason with no 
 | W9 | `stopping` | close could not be confirmed | `stop_unknown` |
 | W10 | `stop_unknown` | observation proves the pane is gone | `stopped` |
 | W11 | `ready`, `start_unknown` | `worker-abandon` | `abandoned` |
+| W12 | `ready` | a tick finds the pane gone or the agent process ended (D10) | `failed` |
 
 A launch stopped at a prompt stays `starting` (its Dispatch `pending`) for up to `launch_prompt_wait_ms`, then types the brief or takes W3. A `worker-stop` in that time ends the attempt; the running start then changes nothing and types nothing. `worker-restart` is W7 and D8 followed by a new attempt (W1, D1) of the same Task, with `retry_of_dispatch_id` naming the old Dispatch.
 
@@ -135,6 +139,9 @@ The projected attempt outcome (`active`, `succeeded`, `failed`, `stopped`, `aban
 | R10 | `release_unknown` | `worker-release` repeated | `release_pending` |
 | R11 | `release_unknown` | observation proves the tab gone | `released` |
 | R12 | `reclaimable`, `retained` | pane reused: `worker-start --terminal` for a new Dispatch; cleanup ownership moves to the new Dispatch (the old row becomes `released`) | `released` |
+| R13 | `active`, `reclaimable`, `retained`, `release_unknown` | a tick finds the pane gone, whether the Dispatch ends then (D10) or had ended before; nothing is left to close | `released` |
+
+An agent that ended while its pane lives leaves the pane `reclaimable` (R2).
 
 The coordinator's turn is not finished while `worker-list --terminal-state reclaimable` returns rows. When a user takes over or closes a pane, pod keeps the same states but release leaves the pane alone (R8).
 
@@ -231,10 +238,22 @@ Added on top of A1 to A4, from other facts:
 | ID | Evidence | Effect |
 |---|---|---|
 | A5 | no heartbeat for 10 minutes | `stale` added, warning only, `liveness` unchanged |
-| A5b | an active, non-exited worker with no progress for `stall_minutes` (default 8; heartbeat, message from the worker, `working` observation, or transcript write; no pending prompt) | pod stores one `escalation` per episode; `stalled` added with `requiresAction: true`, `nextAction` `worker-read`; cleared by any progress after the escalation. `liveness` unchanged |
+| A5b | an active, non-exited worker that never started, or is silent: idle at its prompt, hung, or stalled (below) | pod stores one `escalation` per episode; `stalled` added with `requiresAction: true`, `nextAction` `worker-read`; cleared by progress after the escalation. `liveness` unchanged |
 | A6 | wake ladder exhausted (N4 below) | `unreachable` added with `requiresAction: true`, `liveness` unchanged |
 | A7 | the screen read before a prompt or paste found text a person typed | `interruption` added with `requiresAction: false`, `nextAction` `worker-read`; cleared when a later read finds the input bare |
 | A8 | a `question` or `escalation` from this Dispatch is unanswered for 5 minutes | `guidance` added with `requiresAction: true`, `nextAction` `reply --id <message>` (question) or `worker-read` (escalation); cleared on the reply or on a `send` to the Dispatch |
+
+A5b in detail. Progress is a transcript write or a message from the worker other than a heartbeat (heartbeats only count for `stale`). A worker with a pending prompt, or whose latest message pod refused, is skipped. Each row is one `escalation` from `pod`, with `payload.reason`:
+
+| Reason | When | Priority |
+|---|---|---|
+| `not_started` | `start_grace_minutes` after dispatch: no transcript and no message. At once when the brief input is `rendered_unconfirmed` or `failed` and the transcript does not show it | high |
+| `idle` | herdr says idle or done, no progress for `stall_minutes` | high |
+| `long_command` | herdr says working and one tool command has run for `long_command_minutes`; once per command, adds no attention | normal |
+| `hung` | herdr says working, no tool command, no transcript write for `stall_minutes` | high |
+| `stalled` | no progress for `stall_minutes` and herdr cannot tell which of these it is | high |
+
+A tool command is a process under the agent (or in the pane) other than the shell, the agent, helpers started with the agent, and heartbeat loops. While one runs below `long_command_minutes` the worker counts as making progress.
 
 `unreachable` is cleared when the recipient makes a consuming `check` (N5). `unverifiable` never authorizes stop, abandon, retry, or release. The projection published in `worker-list` carries `liveness`, `activity`, `presence`, `needsInput`, `attention.categories`, `attention.requiresAction`, and `nextAction`. A1 to A4 separate presence from input attention. Unknown activity never erases proven presence; worker reports and screen text never establish process presence; herdr state does. The one screen read, before a prompt or paste, only looks for typed text (A7).
 

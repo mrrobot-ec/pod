@@ -139,6 +139,10 @@ pub struct WorkerGcArgs {
     /// Release retained workers too, as `worker-release` would.
     #[arg(long)]
     pub include_retained: bool,
+    /// Close the panes where herdr restored the session of an ended worker
+    /// (`pod status` lists them).
+    #[arg(long)]
+    pub include_restored: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -779,8 +783,19 @@ pub fn worker_gc(ctx: &Ctx, args: WorkerGcArgs) -> Result<()> {
         ctx,
         &engine,
         "worker-gc",
-        &json!({"run": &run, "include_retained": args.include_retained}),
-        || lifecycle::gc(&engine, run.as_ref(), false, args.include_retained),
+        &json!({
+            "run": &run,
+            "include_retained": args.include_retained,
+            "include_restored": args.include_restored,
+        }),
+        || {
+            let mut receipt = lifecycle::gc(&engine, run.as_ref(), false, args.include_retained)?;
+            if args.include_restored {
+                receipt.restored_closed =
+                    crate::engine::fleet::close_restored(&engine, &receipt.run_id)?;
+            }
+            Ok(receipt)
+        },
     )?;
     let ok = receipt
         .released

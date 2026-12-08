@@ -146,13 +146,31 @@ A live pane can still hold a stuck agent, which is why `presence` and `activity`
 | `failure` | An unsettled agent exited or its pane was confirmed closed (`presence: exited` or `absent`, so `liveness: exited`). | Inspect, then `worker-stop` or `worker-abandon`. The projected outcome is `outcome_unknown` only if no ending is recorded; success, failure, stop, and abandonment take precedence. |
 | `interruption` | A person typed into the worker's pane. pod left the pane alone and sent no nudge or paste. `requiresAction: false`. It shows at the next wake attempt that reads the pane (a tick or a hook after the 3-second quiet window), not at the keystroke. | `nextAction` is `worker-read`. Wait: the category clears when a later read finds the input bare, and the nudge then goes through. The pane is not user-owned by this alone. |
 | `brief_unconfirmed` | herdr accepted the brief pointer but the agent's transcript never showed a user turn containing it. `requiresAction: true`. | `nextAction` is `worker-read`. If the input is empty, type the pointer sentence yourself; pod never retypes it. |
-| `stalled` | pod found no progress from this worker for `stall_minutes` (default 8): no heartbeat, message, `working` observation, or transcript write, and no `worker_done`. It arrives as an `escalation` from `pod` (subject `Stalled: <handle> (<n> min without progress)`, the last screen lines and any background-shell footer in the body), once per stall episode. `requiresAction: true`. | `nextAction` is `worker-read`. Look at what it is waiting on; a hung command means `worker-restart`, a worker that just stopped reporting gets a `send`. Any later heartbeat, message, or activity from the worker ends the episode and clears the category. |
+| `stalled` | pod reported that this worker never started or went silent (see "Escalations from pod"). `requiresAction: true`. | `nextAction` is `worker-read`. Follow the escalation's recommendation. A message other than a heartbeat, or a transcript write, ends the episode and clears the category. |
 | `stale` | No heartbeat for 10 minutes. A worker whose transcript still moves is `stale` without being `stalled`. | Warning only. Never auto-failed. Read the transcript, then wait or ask. |
 | `unreachable` | The wake ladder for that mailbox is exhausted: five nudge attempts with no consuming `check`. `requiresAction: true`. The message is still stored and unread. | For a worker, `nextAction` is `worker-show`, then `worker-read`: find out whether the agent is stuck, then stop or abandon on proof. For the Run mailbox, the status is written to the board for the user. pod never retypes the message body. |
 | `unverifiable` | Process presence is unproven (null). Unknown activity with proven presence is still `live`. | Take no action. Wait and re-observe. |
 | `waiting_on_failed_dependency` | A dependency of this Task failed; the Task stays `pending`. | Retry the dependency or change the plan. |
 
 Run `nextAction` only when its category is one you have verified. For `unverifiable`, it is never a stop, abandon, retry, or release.
+
+## Escalations from pod
+
+pod watches the workers on every tick and writes to your mailbox. Heartbeats are not progress: progress is a transcript write or any other message. Each message carries `payload.reason`, evidence, and a recommendation, and arrives once per episode.
+
+| Subject | Meaning | What to do |
+|---|---|---|
+| `Worker gone: <handle> (pane closed)` | The pane is gone. pod ended the Dispatch. | `pod worker-restart --dispatch <id>`. |
+| `Worker exited: <handle> (agent process ended)` | The pane is a shell again. pod ended the Dispatch. | Read the pane, then `pod worker-restart --dispatch <id>` and release the old worker. |
+| `Closed N abandoned dispatches: ...` | Dead Dispatches with no progress for over 24 hours, ended together. | Restart only what you still need. |
+| `Not started: <handle> (<reason>)` | No transcript and no message after `start_grace_minutes`, or the brief was never submitted. | Look at the screen lines, then `pod worker-restart --dispatch <id>`. |
+| `Idle: <handle> (N min at its prompt, dispatch open)` | It stopped without a `worker_done`, often waiting for something that will not wake it. | `worker-read`, then `send` it a nudge or restart. |
+| `Hung: <handle> (N min in one model request, no output)` | Working, no tool command, nothing written. | `pod worker-restart --dispatch <id>`. |
+| `Long command: <handle> (<command>, running N min)` | One command passed `long_command_minutes`. Priority `normal`. | Nothing if that is expected; otherwise restart. |
+| `Stalled: <handle> (N min without progress)` | No progress, and herdr cannot say why. | `worker-read` and judge. |
+| `Many live workers: N (M retained, K reclaimable)` | More than `live_workers_warn` workers hold a pane. | `pod worker-gc`, or `pod worker-gc --include-retained`. |
+
+`pod status` shows the same under `workers.stalled[].reason`, counts panes under `liveWorkers`, and lists `restoredOrphans` (agents herdr restored for ended workers; `pod worker-gc --include-restored` closes them).
 
 ## Nudges, safe input, and the wake ladder
 
