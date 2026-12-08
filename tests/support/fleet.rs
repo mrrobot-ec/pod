@@ -229,6 +229,13 @@ pub fn tick(env: &TestEnv) {
     wake::tick(&env.engine, &run_id(), Trigger::BarTick).unwrap();
 }
 
+/// The two ticks, 30 s apart, that confirm a worker is gone.
+pub fn tick_to_confirm(env: &TestEnv) {
+    tick(env);
+    advance_seconds(env, 30);
+    tick(env);
+}
+
 /// Every escalation pod stored, oldest first.
 pub fn pod_escalations(env: &TestEnv) -> Vec<messages::MessageRow> {
     let mut rows: Vec<messages::MessageRow> = env

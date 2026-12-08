@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::Engine;
 use crate::engine::safe_input::{self, InputOutcome, Patience};
 use crate::engine::waiting::StateLock;
-use crate::engine::{fleet, liveness};
+use crate::engine::{fleet, lifecycle, liveness};
 use crate::error::{PodError, Result};
 use crate::herdr::{AgentInfo, AgentStatus};
 use crate::ids::{DispatchId, RunId, WakeId};
@@ -116,6 +116,7 @@ pub fn tick(engine: &Engine, run: &RunId, trigger: Trigger) -> Result<TickReport
             attempts: Vec::new(),
         });
     }
+    lifecycle::end_abandoned_starts(engine)?;
     let agents = liveness::agents(engine);
     if let Some(agents) = &agents {
         liveness::release_vanished(engine, agents)?;
@@ -176,6 +177,8 @@ pub fn tick_all(engine: &Engine, trigger: Trigger) -> Result<Vec<(RunId, TickRep
     if trigger == Trigger::ReadOnlyCommand {
         return Ok(Vec::new());
     }
+    // Before anything else: a killed start may be in a Run with no other work.
+    lifecycle::end_abandoned_starts(engine)?;
     let agents = liveness::agents(engine);
     if let Some(agents) = &agents {
         liveness::release_vanished(engine, agents)?;

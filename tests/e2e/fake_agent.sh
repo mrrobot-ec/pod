@@ -103,6 +103,9 @@ case "$mode" in
     ;;
   hold)
     printf '> '
+    # Back at its prompt, as an agent that finished its turn: pod records no
+    # nudge attempt for a working one.
+    report pi idle
     while sleep 60; do :; done
     ;;
   *)

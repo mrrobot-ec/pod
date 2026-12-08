@@ -264,3 +264,137 @@ fn a_correctable_refusal_raises_no_escalation() {
     );
     assert!(refusal_notices(&env).is_empty());
 }
+
+/// A worker in a pane whose recorded agent is someone else.
+fn refused_env() -> (TestEnv, Stranger) {
+    let mut env = TestEnv::new();
+    let stranger = Stranger::spawn();
+    seed(&env, stranger.0.id());
+    env.as_caller(TERMINAL, std::process::id());
+    (env, stranger)
+}
+
+#[test]
+fn an_identity_refusal_tells_the_worker_to_carry_on() {
+    let (env, _stranger) = refused_env();
+    let error = messages::send(&env.engine, input("heartbeat", "alive")).unwrap_err();
+    assert_eq!(error.code, ErrorCode::WorkerIdentityChanged);
+    let steps = error.next_steps.join("\n");
+    assert!(!steps.contains("go idle"), "{steps}");
+    assert!(!steps.contains("stop work"), "{steps}");
+    assert!(steps.contains("stored"), "{steps}");
+    assert!(steps.contains("Do not send it again"), "{steps}");
+    assert!(steps.contains("Carry on with your task"), "{steps}");
+    assert!(
+        steps.contains(&format!("pod check --terminal {HANDLE} --json")),
+        "{steps}"
+    );
+    let notice = refusal_notices(&env).pop().unwrap();
+    let recommendation = notice.recommendation.unwrap();
+    assert!(!recommendation.contains("told to stop"), "{recommendation}");
+    assert!(
+        recommendation.contains(&format!("pod worker-restart --dispatch {DISPATCH}")),
+        "{recommendation}"
+    );
+}
+
+fn long_report() -> SendInput {
+    let mut value = input("worker_done", "finished");
+    value.body = Some(format!("{}THE-END", "a finding. ".repeat(2000)));
+    value.outcome = Some("failed".into());
+    value.reason = Some("blocked_on".into());
+    value.reason_target = Some("task_00000000000f".into());
+    value.files_modified = vec!["src/a.rs".into(), "src/b.rs".into()];
+    value.report_path = Some("notes/report.md".into());
+    value
+}
+
+/// A refused heartbeat in the same hour must not swallow the report's notice.
+#[test]
+fn a_refused_worker_done_reaches_the_coordinator_whole() {
+    let (env, _stranger) = refused_env();
+    messages::send(&env.engine, input("heartbeat", "alive")).unwrap_err();
+    let report = long_report();
+    let body = report.body.clone().unwrap();
+    messages::send(&env.engine, report).unwrap_err();
+    let notices = refusal_notices(&env);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    let notice = notices
+        .iter()
+        .find(|notice| {
+            notice
+                .body
+                .as_deref()
+                .unwrap()
+                .contains("Refused subject: finished")
+        })
+        .expect("the report has its own notice");
+    let text = notice.body.clone().unwrap();
+    assert!(text.contains(&body), "the body is cut");
+    for field in [
+        "outcome: failed",
+        "reason: blocked_on",
+        "reason_target: task_00000000000f",
+        "src/a.rs",
+        "src/b.rs",
+        "report_path: notes/report.md",
+    ] {
+        assert!(text.contains(field), "{field} missing");
+    }
+    let recommendation = notice.recommendation.clone().unwrap();
+    assert!(
+        recommendation.contains("no command that settles"),
+        "{recommendation}"
+    );
+    assert!(
+        recommendation.contains(&format!("pod task-update --id {TASK} --status failed")),
+        "{recommendation}"
+    );
+}
+
+/// The commands the recommendation names, run as written, record the result.
+#[test]
+fn the_recorded_recovery_for_a_refused_report_works() {
+    let (env, _stranger) = refused_env();
+    let mut report = input("worker_done", "finished");
+    report.body = Some("All done.".into());
+    report.outcome = Some("succeeded".into());
+    messages::send(&env.engine, report).unwrap_err();
+    let recommendation = refusal_notices(&env).pop().unwrap().recommendation.unwrap();
+    let commands: Vec<Vec<String>> = recommendation
+        .lines()
+        .filter_map(|line| line.strip_prefix("pod "))
+        .map(|line| {
+            // The only quoted argument is the JSON given to --result.
+            let (head, json) = match line.split_once(" '") {
+                Some((head, json)) => (head, Some(json.trim_end_matches('\''))),
+                None => (line, None),
+            };
+            head.split(' ').chain(json).map(str::to_owned).collect()
+        })
+        .collect();
+    assert_eq!(
+        commands.iter().map(|c| c[0].as_str()).collect::<Vec<_>>(),
+        [
+            "worker-read",
+            "worker-stop",
+            "worker-release",
+            "task-update"
+        ],
+        "{recommendation}"
+    );
+    for args in &commands[1..] {
+        env.pod(Some("term-coordinator"))
+            .args(args)
+            .assert()
+            .success();
+    }
+    let task = env
+        .engine
+        .store
+        .read(|tx| pod::store::rows::tasks::get(tx, &TaskId::from_str(TASK).unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, "completed");
+    assert_eq!(task.result.unwrap()["outcome"], "succeeded");
+}

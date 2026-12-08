@@ -6,10 +6,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- A `worker-start` killed by its caller's tool timeout left its Dispatch `pending` for good. A later tick, startup reconcile, or start now fails it with a reason and a `Launch failed` escalation.
+- `worker_identity_changed` told the worker to go idle. It now says the message was stored and the coordinator alerted, not to resend, and to carry on. The refusal itself is unchanged.
+- A refused `worker_done` could be lost: its escalation was dropped when a refused heartbeat had raised one in the same hour, and held no body or outcome. It now always raises one with the whole report and the commands that record it by hand.
+- One tick that found a pane missing ended a live worker, for example after the pane was moved. pod now follows the agent by name, and a missing pane must be seen on two ticks at least 30 s apart.
+- A kind with no transcript reader kept its Dispatch `pending` for 5 s after the brief, so a quick worker's first report was refused `caller_fenced`.
+- `board` could report that typing `dagr` was not confirmed while the shell was still echoing the line.
+- Three queries that run on every tick scanned growing tables (store schema 5 adds one index and the migration runs on first use).
+
 ### Changed
 
 - `send` to a Dispatch that has ended (by `dispatch:<id>` or handle) is refused with the new code `dispatch_settled` instead of storing mail nobody reads. A finished worker's own `send` and `ask` say when its Dispatch settled.
 - `reply` works for any message a live worker sent, not only for questions. Its receipt's `question` is null then.
+- `worker-restart` ends the old Dispatch as `superseded` and counts nothing toward the circuit breaker.
 - Every Codex worker starts with `-c check_for_update_on_startup=false`.
 - Tabs and spaces pod creates set `DISABLE_AUTO_UPDATE` and `DISABLE_UPDATE_PROMPT`; pod declines oh-my-zsh's update question in a shell herdr opened.
 - `--terminal` and `dispatch --to` accept a worker handle, a `term_...` ID, or a pane ID.
@@ -24,7 +33,7 @@ All notable changes to this project are documented in this file. The format is b
 - `worker_done` with unread mail stores an `Unread mail at worker_done` escalation and warns the worker.
 - A fenced `check --terminal` from a pane pod launched stores a `Worker idle without a dispatch` escalation, at most one per terminal per hour.
 - `pod worker-restart --dispatch <id> [--handle <name>]`: stop a worker and start the same Task again with the same launch options and folder.
-- `[defaults] launch_prompt_wait_ms` (default 120000): a launch that stops at a prompt is waited for, and the brief is typed once a person answers.
+- `[defaults] launch_prompt_wait_ms` (default 60000): a launch that stops at a prompt is waited for, and the brief is typed once a person answers.
 - `--allow-shared-worktree` on `worker-start`, and the `worktree_busy` error for a second active worker in one worktree.
 - Every failed start stores a reason and a `Launch failed: <handle> ...` escalation.
 - `Not started` escalation after `start_grace_minutes` (new, default 3) or an unconfirmed brief.

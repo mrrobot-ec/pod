@@ -302,7 +302,7 @@ pub fn send_in(
                 row.priority = "high".to_owned();
                 row.rejected_reason = Some(reason);
                 messages::insert(tx, &row)?;
-                report_refusal(tx, now, run, from, dispatch, &error, &row)?;
+                report_refusal(tx, now, run, from, dispatch, &error, &row, worker_done)?;
                 Some(StoredRefusal {
                     run_id: run.clone(),
                     mailbox: row.mailbox.clone(),
@@ -467,11 +467,17 @@ pub fn send_in(
         Identity::Verified => None,
         Identity::Fallback(warning) => Some(warning),
         Identity::Mismatch => {
+            // The refusal keeps a stranger from settling the Dispatch. It
+            // does not idle the worker: a mistaken one cost 25 minutes of a
+            // review (2026-12-08).
             return refuse_here(PodError::new(
                 ErrorCode::WorkerIdentityChanged,
                 "the recorded agent process is not an ancestor of this pod process",
                 &[
-                    "Do not retry. The message was stored for the coordinator; stop work and go idle.",
+                    "The message was stored and the coordinator was alerted. Do not send it again.",
+                    &format!(
+                        "Carry on with your task unless the coordinator says otherwise: pod check --terminal {handle} --json"
+                    ),
                 ],
             ));
         }
@@ -1008,10 +1014,12 @@ fn parent_pid(_pid: u32) -> Option<u32> {
     None
 }
 
-/// Tells the coordinator about a refusal the worker will not recover from by
-/// itself: it was told to stop and go idle, and a `status` that looks like
-/// its last heartbeat is easy to miss (a worker sat idle for 5 hours,
-/// 2026-11-15). Refusals the worker can correct and resend are left alone.
+/// Tells the coordinator about an identity or fencing refusal: the worker
+/// cannot fix it, and a `status` that looks like its last heartbeat is easy to
+/// miss (a worker sat idle for 5 hours, 2026-11-15). A refused `worker_done`
+/// is carried whole and is never folded into an earlier notice. Refusals the
+/// worker can correct and resend are left alone.
+#[allow(clippy::too_many_arguments)]
 fn report_refusal(
     tx: &Tx<'_>,
     now: DateTime<Utc>,
@@ -1020,6 +1028,7 @@ fn report_refusal(
     dispatch: Option<&DispatchRow>,
     error: &PodError,
     refused: &MessageRow,
+    worker_done: bool,
 ) -> Result<()> {
     if !matches!(
         error.code,
@@ -1029,33 +1038,88 @@ fn report_refusal(
     }
     let code = error_code(&error.code);
     let about = dispatch.map_or_else(|| from.to_owned(), |row| row.id.to_string());
+    let mut body = format!(
+        "pod refused a message from {from}: {}.\nRefused subject: {}\nThe message is stored as {} (type status).",
+        error.message, refused.subject, refused.id
+    );
+    if worker_done {
+        body.push_str(&report_in_full(refused));
+    }
     let recommendation = match dispatch {
+        Some(row) if worker_done => record_by_hand(row, refused),
+        Some(row) if error.code == ErrorCode::WorkerIdentityChanged => format!(
+            "Run pod worker-show --dispatch {id} and pod worker-read --dispatch {id}. The sender was told to carry on. If the agent in the pane is not the one doing this task, run pod worker-restart --dispatch {id}",
+            id = row.id
+        ),
         Some(row) => format!(
-            "Run pod worker-show --dispatch {id} and pod worker-read --dispatch {id}. The sender was told to stop: if it is this Dispatch's worker and the work is unfinished, start the task again (run pod worker-stop --dispatch {id} first while the Dispatch is still active).",
+            "Run pod worker-show --dispatch {id} and pod worker-read --dispatch {id}. The sender was told to stop: if it is this Dispatch's worker and the work is unfinished, run pod worker-restart --dispatch {id}",
             id = row.id
         ),
         None => "Run pod worker-list to find the sender and check that it has a current Dispatch."
             .to_owned(),
     };
-    notices::store_hourly(
-        tx,
-        now,
-        notices::Notice {
-            run,
-            reason: "refused_report",
-            key: format!("{about}:{code}"),
-            dispatch: dispatch.map(|row| &row.id),
-            task: dispatch.map(|row| &row.task_id),
-            subject: format!("Refused report from {from}: {code}"),
-            body: format!(
-                "pod refused a message from {from}: {}.\nRefused subject: {}\nThe message is stored as {} (type status).",
-                error.message, refused.subject, refused.id
-            ),
-            evidence: refused.id.to_string(),
-            recommendation,
-        },
-    )?;
+    let notice = notices::Notice {
+        run,
+        reason: "refused_report",
+        key: format!("{about}:{code}"),
+        dispatch: dispatch.map(|row| &row.id),
+        task: dispatch.map(|row| &row.task_id),
+        subject: format!("Refused report from {from}: {code}"),
+        body,
+        evidence: refused.id.to_string(),
+        recommendation,
+    };
+    if worker_done {
+        notices::store(tx, now, notice)?;
+    } else {
+        notices::store_hourly(tx, now, notice)?;
+    }
     Ok(())
+}
+
+/// Every field of a refused `worker_done`, uncut.
+fn report_in_full(refused: &MessageRow) -> String {
+    let mut text = "\n\nThe refused worker_done, in full:".to_owned();
+    if let Some(fields) = refused.payload.as_ref().and_then(Value::as_object) {
+        for (name, value) in fields {
+            if matches!(name.as_str(), "task_id" | "dispatch_id") {
+                continue;
+            }
+            let value = value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_owned);
+            text.push_str(&format!("\n{name}: {value}"));
+        }
+    }
+    text.push_str("\nbody:\n");
+    text.push_str(refused.body.as_deref().unwrap_or("(none)"));
+    text
+}
+
+/// pod settles a Dispatch only from a report it accepts, so the coordinator
+/// records a refused one on the Task. Each command sits on its own line.
+fn record_by_hand(dispatch: &DispatchRow, refused: &MessageRow) -> String {
+    let outcome = refused
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.get("outcome"))
+        .and_then(Value::as_str)
+        .unwrap_or("succeeded");
+    let status = if outcome == "failed" {
+        "failed"
+    } else {
+        "completed"
+    };
+    let result = json!({"outcome": outcome, "refused_report": refused.id});
+    let (id, task) = (&dispatch.id, &dispatch.task_id);
+    let stop = if is_active(dispatch) {
+        format!("pod worker-stop --dispatch {id}\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "There is no command that settles a Dispatch with a refused report. Check that the report is this task's work, then record it on the Task:\npod worker-read --dispatch {id}\n{stop}pod worker-release --dispatch {id}\npod task-update --id {task} --status {status} --result '{result}'"
+    )
 }
 
 /// Mail still unread when `worker_done` settles the Dispatch is mail its

@@ -295,8 +295,8 @@ fn doctor_lists_the_kinds_with_a_launch_table() {
 fn doctor_names_the_store_and_binary_schema_versions_without_migrating() {
     let env = TestEnv::new();
     let latest = pod::store::schema::LATEST_VERSION;
-    // Version 3 is 0.2.0's (`runs.budget_usd`); version 4 adds the indexes.
-    assert_eq!(latest, 4);
+    // Version 3 is 0.2.0's (`runs.budget_usd`); versions 4 and 5 add indexes.
+    assert_eq!(latest, 5);
     let store = |version: u32| {
         let connection = rusqlite::Connection::open(&env.engine.paths.db_path).unwrap();
         connection

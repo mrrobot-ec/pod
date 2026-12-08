@@ -733,6 +733,8 @@ fn restart() {
     session.create_run();
     let worker = session.start_worker("hold");
     session.wait_worker_idle(&worker);
+    // As in `nudge`: the commit attempts only past the 3-second quiet window.
+    thread::sleep(Duration::from_millis(3_500));
     let mailbox = format!("dispatch:{}", worker.dispatch);
     session.pod(&[
         "send",

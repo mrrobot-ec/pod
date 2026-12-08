@@ -33,7 +33,7 @@ Other variables pod reads: `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HERDR_SOCKET_PA
 nested_depth_max = 1
 heartbeat_minutes = 5
 stall_minutes = 8
-launch_prompt_wait_ms = 120000
+launch_prompt_wait_ms = 60000
 start_grace_minutes = 3
 long_command_minutes = 45
 live_workers_warn = 20
@@ -66,7 +66,7 @@ The `sol` preset is the reviewer: a codex agent at `xhigh` effort. `terra` is th
 |---|---|---|---|---|
 | `nested_depth_max` | integer | `1` | `>= 0`. At `1`, workers may not start workers. A start whose depth would exceed it returns `nested_worker_depth_exceeded`. | `worker-start`, `dispatch` (preflight); preamble rendering for the `=== SUB-DISPATCH ===` section |
 | `heartbeat_minutes` | integer | `5` | `>= 1`. | `worker-start`, `dispatch` (the cadence printed in the preamble) |
-| `launch_prompt_wait_ms` | integer | `120000` | `>= 0`, milliseconds. How long `worker-start` waits for a person to answer a prompt a launching agent stopped at, counted from the first time pod sees it. pod types the brief once the agent is idle; the start fails when the wait runs out. `0` fails at once. | `worker-start`, `worker-restart`, `dispatch` |
+| `launch_prompt_wait_ms` | integer | `60000` | `>= 0`, milliseconds. How long `worker-start` waits for a person to answer a prompt a launching agent stopped at, counted from the first time pod sees it. pod types the brief once the agent is idle; the start fails when the wait runs out. `0` fails at once. | `worker-start`, `worker-restart`, `dispatch` |
 | `stall_minutes` | integer | `8` | `>= 0`. Minutes a dispatched worker may go without progress (a transcript write, or a message other than a heartbeat) before pod stores an `idle`, `hung`, or `stalled` `escalation` for it and adds the `stalled` attention category. `0` turns these and `long_command` off. A worker waiting on a prompt is never counted; it has its own escalation. | the stall sweep (`check --wait`, `ask`, `pod usage --tick`, mutating commands, idle hooks) |
 | `start_grace_minutes` | integer | `3` | `>= 0`. Minutes after dispatch by which a worker must have a transcript or have sent a message, else pod stores a `not_started` `escalation`. `0` turns the whole not-started check off, the unconfirmed brief included. | the stall sweep |
 | `long_command_minutes` | integer | `45` | `>= 0`. Minutes one tool command may run before pod reports it (`long_command`, priority `normal`). `0` never reports a running command. | the stall sweep |

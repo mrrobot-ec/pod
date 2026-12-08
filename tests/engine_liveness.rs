@@ -20,7 +20,7 @@ fn a_closed_pane_fails_the_dispatch_and_frees_the_task() {
     message_from(&env, &worker, "status");
     close_pane(&env, &worker);
     advance_minutes(&env, 1);
-    tick(&env);
+    tick_to_confirm(&env);
 
     let dispatch = dispatch_row(&env, &worker);
     assert_eq!(dispatch.status, "failed");
@@ -89,7 +89,7 @@ fn the_third_failure_breaks_the_circuit() {
         })
         .unwrap();
     close_pane(&env, &worker);
-    tick(&env);
+    tick_to_confirm(&env);
     assert_eq!(dispatch_row(&env, &worker).status, "circuit_broken");
     assert_eq!(task_status(&env, &worker), "failed");
 }
@@ -200,7 +200,7 @@ fn dispatches_abandoned_for_a_day_close_with_one_summary() {
     for worker in old.iter().chain([&fresh]) {
         close_pane(&env, worker);
     }
-    tick(&env);
+    tick_to_confirm(&env);
 
     for worker in old.iter().chain([&fresh]) {
         assert_eq!(dispatch_row(&env, worker).status, "failed");
@@ -288,6 +288,8 @@ fn fifty_dispatched_workers_fit_the_tab_bar_budget() {
     for worker in &all {
         close_pane(&env, worker);
     }
+    tick(&env);
+    advance_seconds(&env, 30);
     let started = std::time::Instant::now();
     tick(&env);
     let closing = started.elapsed();
@@ -296,4 +298,193 @@ fn fifty_dispatched_workers_fit_the_tab_bar_budget() {
     for worker in &all {
         assert_eq!(dispatch_row(&env, worker).status, "failed");
     }
+}
+
+// A pane herdr no longer lists under its recorded ID is not yet a dead worker.
+
+/// herdr moved the worker's pane to workspace `w7`: new pane ID, same agent
+/// name and terminal.
+fn move_pane(env: &TestEnv, worker: &Seeded, terminal: &str) -> Seeded {
+    let moved = Seeded {
+        number: worker.number,
+        dispatch: worker.dispatch.clone(),
+        task: worker.task.clone(),
+        handle: worker.handle.clone(),
+        pane: format!("w7:p{}", worker.number),
+    };
+    close_pane(env, worker);
+    env.herdr.add_pane(&moved.pane, terminal, "w7");
+    set_status(env, &moved, AgentStatus::Idle);
+    moved
+}
+
+fn set_tab(env: &TestEnv, worker: &Seeded) {
+    env.engine
+        .store
+        .tx(|tx| {
+            tx.0.execute(
+                "UPDATE workers SET tab_id = 'w1:t1', terminal_id = ?1, workspace_id = 'ws_fake'
+                 WHERE dispatch_id = ?2",
+                (format!("term-w{}", worker.number), worker.dispatch.as_str()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_moved_pane_keeps_the_dispatch_and_is_followed() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    set_tab(&env, &worker);
+    let moved = move_pane(&env, &worker, "term-restored");
+    tick(&env);
+    advance_seconds(&env, 31);
+    tick(&env);
+
+    assert_eq!(dispatch_row(&env, &worker).status, "dispatched");
+    assert!(pod_escalations(&env).is_empty(), "{:?}", subjects(&env));
+    let row = worker_row(&env, &worker);
+    assert_eq!(row.pane_id.as_deref(), Some(moved.pane.as_str()));
+    assert_eq!(row.workspace_id.as_deref(), Some("w7"));
+    assert_eq!(row.terminal_id.as_deref(), Some("term-restored"));
+    // The old tab is not the worker's any more.
+    assert_eq!(row.tab_id, None);
+    assert_eq!(
+        dispatch_row(&env, &worker).assignee_terminal_id.as_deref(),
+        Some("term-restored")
+    );
+}
+
+#[test]
+fn a_released_worker_that_moved_loses_only_its_pane() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    set_tab(&env, &worker);
+    let moved = move_pane(&env, &worker, "term-w1");
+    tick(&env);
+    pod::engine::lifecycle::stop(&env.engine, &worker.dispatch).unwrap();
+    assert!(!pane_exists(&env, &moved.pane));
+    let released = pod::engine::lifecycle::release(&env.engine, &worker.dispatch).unwrap();
+    assert!(released.closed_tabs.is_empty(), "{released:?}");
+    assert!(
+        !env.herdr.calls().iter().any(|c| c.starts_with("tab_close")),
+        "{:?}",
+        env.herdr.calls()
+    );
+}
+
+/// A settled worker someone kept for reuse moves too.
+#[test]
+fn a_moved_pane_of_a_settled_worker_is_not_released() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    env.engine
+        .store
+        .tx(|tx| {
+            tx.0.execute("UPDATE dispatches SET status = 'completed'", [])?;
+            tx.0.execute(
+                "UPDATE workers SET state = 'succeeded', terminal_state = 'retained'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let moved = move_pane(&env, &worker, "term-w1");
+    tick(&env);
+    let row = worker_row(&env, &worker);
+    assert_eq!(row.terminal_state, "retained");
+    assert_eq!(row.pane_id.as_deref(), Some(moved.pane.as_str()));
+}
+
+#[test]
+fn the_herdr_startup_reconcile_follows_a_moved_pane() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    let moved = move_pane(&env, &worker, "term-restored");
+    let report = pod::engine::reconcile::startup(&env.engine).unwrap();
+    assert_eq!((report.present, report.missing), (1, 0));
+    let row = worker_row(&env, &worker);
+    assert_eq!(row.pane_id.as_deref(), Some(moved.pane.as_str()));
+    assert!(!row.user_owned, "{row:?}");
+}
+
+/// A closed worker's name is free, and the next worker may take it.
+#[test]
+fn a_newer_worker_with_the_same_name_is_not_the_old_one_moved() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let old = seed_worker(&env, 1);
+    advance_minutes(&env, 1);
+    let new = seed_worker(&env, 2);
+    env.engine
+        .store
+        .tx(|tx| {
+            tx.0.execute(
+                "UPDATE dispatches SET assignee_handle = 'w1' WHERE id = ?1",
+                [new.dispatch.as_str()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    close_pane(&env, &old);
+    env.herdr.remove_agent(&new.handle);
+    set_status(
+        &env,
+        &Seeded {
+            number: 2,
+            dispatch: new.dispatch.clone(),
+            task: new.task.clone(),
+            handle: "w1".into(),
+            pane: new.pane.clone(),
+        },
+        AgentStatus::Working,
+    );
+    tick(&env);
+    advance_seconds(&env, 31);
+    tick(&env);
+    assert_eq!(dispatch_row(&env, &old).status, "failed");
+    assert_eq!(worker_row(&env, &old).pane_id.as_deref(), Some("pane-w1"));
+    assert_eq!(dispatch_row(&env, &new).status, "dispatched");
+}
+
+#[test]
+fn a_pane_gone_on_one_tick_only_ends_nothing() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    close_pane(&env, &worker);
+    tick(&env);
+    assert_eq!(dispatch_row(&env, &worker).status, "dispatched");
+    // herdr finished restoring: the pane is back, and the count starts over.
+    advance_seconds(&env, 40);
+    env.herdr.add_pane(&worker.pane, "term-w1", "ws_fake");
+    set_status(&env, &worker, AgentStatus::Idle);
+    tick(&env);
+    advance_seconds(&env, 40);
+    close_pane(&env, &worker);
+    tick(&env);
+    assert_eq!(dispatch_row(&env, &worker).status, "dispatched");
+    assert_eq!(worker_row(&env, &worker).terminal_state, "active");
+    assert!(pod_escalations(&env).is_empty(), "{:?}", subjects(&env));
+}
+
+#[test]
+fn a_pane_gone_on_two_ticks_thirty_seconds_apart_ends_the_dispatch() {
+    let mut env = TestEnv::new();
+    seed_run(&mut env);
+    let worker = seed_worker(&env, 1);
+    close_pane(&env, &worker);
+    tick(&env);
+    advance_seconds(&env, 29);
+    tick(&env);
+    assert_eq!(dispatch_row(&env, &worker).status, "dispatched");
+    advance_seconds(&env, 1);
+    tick(&env);
+    assert_eq!(dispatch_row(&env, &worker).status, "failed");
+    assert_eq!(subjects(&env), ["Worker gone: w1 (pane closed)"]);
 }

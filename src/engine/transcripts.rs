@@ -199,7 +199,9 @@ fn proof_among(worker: &WorkerRow, agents: &[AgentInfo]) -> Option<Proof> {
 }
 
 /// Polls the Dispatch's transcript for up to `window` (one look at least)
-/// for a user turn containing `needle`.
+/// for a user turn containing `needle`. A kind with no reader is not waited
+/// for: nothing will ever show, and the Dispatch stays `pending`, refusing its
+/// worker's reports, for as long as this looks.
 pub fn wait_for_user_text(
     engine: &Engine,
     dispatch: &DispatchId,
@@ -207,6 +209,9 @@ pub fn wait_for_user_text(
     needle: &str,
     window: Duration,
 ) -> Result<BriefProof> {
+    if kind.is_some_and(|kind| reader_for(kind).is_none()) {
+        return Ok(BriefProof::Unproven);
+    }
     let deadline = Instant::now() + window;
     let mut located = false;
     loop {

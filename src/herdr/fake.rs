@@ -136,6 +136,8 @@ impl FakeHerdr {
     /// - `POD_FAKE_AGENT_START_ERROR`: every `agent_start` fails with it.
     /// - `POD_FAKE_RENDER_SENT_TEXT=0`: pasted text never shows on screen, so
     ///   safe input reports `rendered_unconfirmed`.
+    /// - `POD_FAKE_LAUNCH_PROMPT`: the first agent started comes up blocked at
+    ///   a prompt showing it, and stays there.
     pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
         let fake = Self::new();
         // Each `pod` process gets a fresh fake; numbering its tabs and panes
@@ -150,6 +152,9 @@ impl FakeHerdr {
         }
         if env("POD_FAKE_RENDER_SENT_TEXT").as_deref() == Some("0") {
             fake.set_render_sent_text(false);
+        }
+        if let Some(screen) = env("POD_FAKE_LAUNCH_PROMPT") {
+            fake.block_next_launch(&screen, None);
         }
         let entries = |name: &str| {
             env(name)

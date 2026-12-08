@@ -668,18 +668,28 @@ pub fn type_and_submit(herdr: &dyn Herdr, pane_id: &str, text: &str) -> Result<I
     Ok(InputOutcome::Delivered)
 }
 
+/// How long a shell gets to show a typed line, and how often pod looks.
+const ECHO_WAIT: Duration = Duration::from_secs(2);
+const ECHO_POLL: Duration = Duration::from_millis(50);
+
 /// Types one command line into a shell pane pod just created (the repo
 /// setup argv, spec 7.3): paste, confirm it is visible, then Enter. There is
 /// no agent to prove idle, so the agent preconditions of `type_and_submit`
 /// do not apply; the pane is new and holds nothing else. Visibility ignores
-/// whitespace, because a narrow pane soft-wraps the line.
+/// whitespace, because a narrow pane soft-wraps the line. A shell echoes a
+/// long line over some tens of milliseconds, so the screen is polled for up
+/// to [`ECHO_WAIT`].
 pub fn type_command(herdr: &dyn Herdr, pane_id: &str, command: &str) -> Result<InputOutcome> {
     if let Err(error) = herdr.pane_send_text(pane_id, command) {
         return Ok(InputOutcome::Failed(error.message));
     }
-    match screen(herdr, pane_id, 2000) {
-        Ok(screen) if squash(&screen).contains(&squash(command)) => {}
-        _ => return Ok(InputOutcome::RenderedUnconfirmed),
+    let deadline = Instant::now() + ECHO_WAIT;
+    loop {
+        match screen(herdr, pane_id, 2000) {
+            Ok(screen) if squash(&screen).contains(&squash(command)) => break,
+            _ if Instant::now() >= deadline => return Ok(InputOutcome::RenderedUnconfirmed),
+            _ => std::thread::sleep(ECHO_POLL),
+        }
     }
     if herdr.pane_send_keys(pane_id, &["Enter"]).is_err() {
         return Ok(InputOutcome::RenderedUnconfirmed);

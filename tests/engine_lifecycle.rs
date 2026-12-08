@@ -969,7 +969,7 @@ fn worker_gc_releases_every_reclaimable_worker_and_keeps_the_rest() {
 #[test]
 fn worker_user_owned_migration_setter_and_release_skip() {
     let (env, run, task) = seeded();
-    assert_eq!(env.engine.store.user_version().unwrap(), 4);
+    assert_eq!(env.engine.store.user_version().unwrap(), 5);
     let start = lifecycle::worker_start(&env.engine, input(task, run)).unwrap();
     env.engine
         .store

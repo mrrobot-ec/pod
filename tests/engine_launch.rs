@@ -8,7 +8,7 @@ use std::time::Duration;
 use pod::ErrorCode;
 use pod::engine::lifecycle::{self, Setup, StartInput, StartReceipt, Worktree};
 use pod::engine::safe_input::{self, InputOutcome, Patience};
-use pod::engine::{runs, tasks};
+use pod::engine::{reconcile, runs, tasks, wake};
 use pod::herdr::{AgentInfo, AgentStatus, PromptOutcome};
 use pod::ids::{DispatchId, RunId, TaskId};
 use pod::store::rows::{dispatches, messages, workers};
@@ -211,10 +211,10 @@ fn every_codex_launch_turns_the_update_check_off() {
 }
 
 #[test]
-fn launch_prompt_wait_defaults_to_two_minutes() {
+fn launch_prompt_wait_defaults_to_one_minute() {
     assert_eq!(
         pod::Config::default().defaults.launch_prompt_wait_ms,
-        120_000
+        60_000
     );
 }
 
@@ -758,7 +758,8 @@ fn restart_stops_the_worker_and_starts_the_same_launch_in_the_same_folder() {
     assert_eq!(env.herdr.agent_start_argv().pop().unwrap(), first_argv);
     let old = dispatch_row(&env, &first.dispatch_id);
     assert_eq!(old.status, "failed");
-    assert_eq!(old.termination_reason.as_deref(), Some("canceled"));
+    assert_eq!(old.termination_reason.as_deref(), Some("superseded"));
+    assert_eq!(old.failure_count, 0, "a restart is not a failure");
     assert!(
         env.herdr
             .calls()
@@ -810,17 +811,64 @@ fn restart_refuses_a_completed_dispatch_and_changes_nothing() {
     );
 }
 
-/// A third stop would trip the circuit breaker and leave nothing to start, so
-/// restart refuses before it stops anything.
+/// A restart is the coordinator replacing a worker, not the Task failing, so
+/// it never feeds the circuit breaker.
 #[test]
-fn restart_refuses_when_stopping_would_trip_the_breaker() {
+fn restarts_never_count_against_the_breaker() {
     let (env, run) = seeded();
-    let first = start(&env, &run, "codex");
-    let second = lifecycle::restart(&env.engine, &first.dispatch_id, None).unwrap();
-    let third = lifecycle::restart(&env.engine, &second.dispatch_id, None).unwrap();
-    let error = lifecycle::restart(&env.engine, &third.dispatch_id, None).unwrap_err();
+    let mut latest = start(&env, &run, "codex");
+    for _ in 0..4 {
+        let next = lifecycle::restart(&env.engine, &latest.dispatch_id, None).unwrap();
+        assert_eq!(next.state, "ready", "{next:?}");
+        let old = dispatch_row(&env, &latest.dispatch_id);
+        assert_eq!(old.status, "failed");
+        assert_eq!(old.termination_reason.as_deref(), Some("superseded"));
+        assert_eq!(old.failure_count, 0);
+        latest = next;
+    }
+    assert_eq!(dispatch_row(&env, &latest.dispatch_id).failure_count, 0);
+    // A real stop still counts, and a restart carries that count on.
+    lifecycle::stop(&env.engine, &latest.dispatch_id).unwrap();
+    assert_eq!(dispatch_row(&env, &latest.dispatch_id).failure_count, 1);
+    let again = lifecycle::restart(&env.engine, &latest.dispatch_id, None).unwrap();
+    assert_eq!(dispatch_row(&env, &again.dispatch_id).failure_count, 1);
+}
+
+#[test]
+fn restart_still_refuses_a_task_whose_breaker_is_open() {
+    let (env, run) = seeded();
+    let mut input = input(&env, &run, "codex");
+    let task = input.task.clone().unwrap();
+    let mut latest = lifecycle::worker_start(&env.engine, input.clone()).unwrap();
+    lifecycle::stop(&env.engine, &latest.dispatch_id).unwrap();
+    for _ in 0..2 {
+        input.task = Some(task.clone());
+        latest = lifecycle::worker_start(&env.engine, input.clone()).unwrap();
+        lifecycle::stop(&env.engine, &latest.dispatch_id).unwrap();
+    }
+    assert_eq!(
+        dispatch_row(&env, &latest.dispatch_id).status,
+        "circuit_broken"
+    );
+    let error = lifecycle::restart(&env.engine, &latest.dispatch_id, None).unwrap_err();
     assert_eq!(error.code, ErrorCode::TaskNotStartable, "{error:?}");
-    assert_eq!(dispatch_row(&env, &third.dispatch_id).status, "dispatched");
+}
+
+/// Two earlier failures no longer stop a restart: it adds none.
+#[test]
+fn restart_works_with_two_failures_already_counted() {
+    let (env, run) = seeded();
+    let mut input = input(&env, &run, "codex");
+    let first = lifecycle::worker_start(&env.engine, input.clone()).unwrap();
+    lifecycle::stop(&env.engine, &first.dispatch_id).unwrap();
+    input.task = Some(first.task_id.clone());
+    let second = lifecycle::worker_start(&env.engine, input.clone()).unwrap();
+    lifecycle::stop(&env.engine, &second.dispatch_id).unwrap();
+    input.task = Some(first.task_id.clone());
+    let third = lifecycle::worker_start(&env.engine, input).unwrap();
+    let fourth = lifecycle::restart(&env.engine, &third.dispatch_id, None).unwrap();
+    assert_eq!(fourth.state, "ready", "{fourth:?}");
+    assert_eq!(dispatch_row(&env, &fourth.dispatch_id).failure_count, 2);
 }
 
 #[test]
@@ -932,5 +980,231 @@ fn a_handle_herdr_dropped_is_found_through_the_store() {
     assert!(
         brief_of(&env.herdr.submissions().pop().unwrap().1).contains("do work"),
         "{receipt:?}"
+    );
+}
+
+// 7. A `worker-start` killed while it waits (a coordinator's tool timeout).
+
+/// Runs `pod worker-start` as its own process against a launch that stops at a
+/// prompt, and kills it once it is waiting for a person.
+fn killed_start(env: &TestEnv) -> (RunId, dispatches::DispatchRow) {
+    let command = |args: &[&str]| {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("pod"));
+        command
+            .env_clear()
+            .env("HOME", env.tmp.path())
+            .env("POD_STATE_DIR", env.tmp.path().join("state"))
+            .env("HERDR_SOCKET_PATH", "/tmp/herdr/test.sock")
+            .env("POD_FAKE_HERDR", "1")
+            .envs(support::fake_caller_env("term-cli"))
+            .current_dir(env.tmp.path())
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    };
+    assert!(
+        command(&["run-create", "--objective", "killed"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = command(&["worker-start", "--spec", "work", "--agent", "codex"])
+        .env("POD_FAKE_LAUNCH_PROMPT", UPDATE_MENU)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let row = loop {
+        let waiting = env
+            .engine
+            .store
+            .read(dispatches::list_active)
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                mail(env, &row.run_id)
+                    .iter()
+                    .any(|m| m.subject.starts_with("Blocked on a prompt"))
+            });
+        if let Some(row) = waiting {
+            break row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the start never reached its prompt"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(dispatch_row(env, &row.id).status, "pending");
+    // The worker pane outlives the killed command, as it does in herdr.
+    let worker = worker_row(env, &row.id);
+    env.herdr.add_pane(
+        worker.pane_id.as_deref().unwrap(),
+        worker.terminal_id.as_deref().unwrap(),
+        "ws_fake",
+    );
+    (row.run_id.clone(), row)
+}
+
+fn assert_failed_as_killed(env: &TestEnv, run: &RunId, row: &dispatches::DispatchRow) {
+    let ended = dispatch_row(env, &row.id);
+    assert_eq!(ended.status, "failed");
+    let reason = ended.last_failure.unwrap();
+    assert!(
+        reason.contains("ended before the start finished"),
+        "{reason}"
+    );
+    assert_eq!(ended.failure_count, 1);
+    let worker = worker_row(env, &row.id);
+    assert_eq!(worker.state, "failed");
+    assert_eq!(worker.terminal_state, "reclaimable");
+    let failed = escalation(env, run, "Launch failed: codex");
+    assert!(
+        failed
+            .body
+            .unwrap()
+            .contains("ended before the start finished")
+    );
+    assert!(
+        failed
+            .recommendation
+            .unwrap()
+            .contains(&format!("pod worker-restart --dispatch {}", row.id))
+    );
+    let task = env
+        .engine
+        .store
+        .read(|tx| pod::store::rows::tasks::get(tx, &row.task_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, "ready");
+}
+
+#[test]
+fn a_start_killed_during_the_prompt_wait_is_failed_by_the_next_tick() {
+    let env = TestEnv::new();
+    let (run, row) = killed_start(&env);
+    wake::tick(&env.engine, &run, wake::Trigger::WaitTick).unwrap();
+    assert_failed_as_killed(&env, &run, &row);
+    // Once only.
+    wake::tick(&env.engine, &run, wake::Trigger::WaitTick).unwrap();
+    let launches = mail(&env, &run)
+        .iter()
+        .filter(|m| m.subject.starts_with("Launch failed"))
+        .count();
+    assert_eq!(launches, 1);
+}
+
+#[test]
+fn a_start_killed_during_the_prompt_wait_is_failed_by_the_bar_tick_and_reconcile() {
+    // The bar tick visits Runs with `dispatched` work; this Run has none.
+    let env = TestEnv::new();
+    let (run, row) = killed_start(&env);
+    wake::tick_all(&env.engine, wake::Trigger::BarTick).unwrap();
+    assert_failed_as_killed(&env, &run, &row);
+
+    let env = TestEnv::new();
+    let (run, row) = killed_start(&env);
+    reconcile::startup(&env.engine).unwrap();
+    assert_failed_as_killed(&env, &run, &row);
+}
+
+#[test]
+fn a_tick_leaves_a_start_that_is_still_running_alone() {
+    let (mut env, run) = seeded();
+    env.engine.config.defaults.launch_prompt_wait_ms = 10_000;
+    env.herdr.block_next_launch(UPDATE_MENU, None);
+    env.herdr.script_agent_status("codex", AgentStatus::Blocked);
+    let other = env.second_engine();
+    let start_input = input(&env, &run, "codex");
+    let task = start_input.task.clone().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let row = loop {
+                let waiting = other
+                    .store
+                    .read(|tx| dispatches::list_by_task(tx, &task))
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.assignee_pid.is_some());
+                if let Some(row) = waiting {
+                    break row;
+                }
+                assert!(std::time::Instant::now() < deadline, "no pending Dispatch");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            wake::tick(&other, &run, wake::Trigger::WaitTick).unwrap();
+            let status = other
+                .store
+                .read(|tx| dispatches::get(tx, &row.id))
+                .unwrap()
+                .unwrap()
+                .status;
+            assert_eq!(status, "pending");
+            lifecycle::stop(&other, &row.id).unwrap();
+        });
+        lifecycle::worker_start(&env.engine, start_input).unwrap()
+    });
+}
+
+/// The retry a coordinator makes first must not be refused for the dead row.
+#[test]
+fn starting_the_task_again_clears_a_killed_start_first() {
+    let env = TestEnv::new();
+    let (_, row) = killed_start(&env);
+    let again = env
+        .pod(Some("term-cli"))
+        .current_dir(env.tmp.path())
+        .args([
+            "worker-start",
+            "--task",
+            row.task_id.as_str(),
+            "--agent",
+            "codex",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(value["state"], "ready", "{value}");
+    assert_eq!(dispatch_row(&env, &row.id).status, "failed");
+}
+
+#[test]
+fn a_finished_start_leaves_no_start_lock_behind() {
+    let (env, run) = seeded();
+    start(&env, &run, "codex");
+    env.herdr.fail_agent_start("agent command not found");
+    start(&env, &run, "claude");
+    let left: Vec<String> = std::fs::read_dir(&env.engine.paths.state_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("start-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+// 8. A shell that is still echoing a long line (herdr 0.9.4, `pod board`).
+
+#[test]
+fn a_command_the_shell_is_still_echoing_is_waited_for_then_entered() {
+    let (env, _) = seeded();
+    env.herdr.add_pane("pane_s", "term_s", "ws_fake");
+    let command = "'/usr/local/bin/dagr' view '/a/long/path/to/run.json'";
+    let half = "% '/usr/local/bin/da".to_owned();
+    let whole = format!("% {command}");
+    env.herdr.script_screens("pane_s", &[&half, &half, &whole]);
+    let outcome = safe_input::type_command(env.engine.herdr.as_ref(), "pane_s", command).unwrap();
+    assert_eq!(outcome, InputOutcome::Delivered);
+    assert!(
+        env.herdr
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("pane_send_keys:pane_s")),
+        "{:?}",
+        env.herdr.calls()
     );
 }

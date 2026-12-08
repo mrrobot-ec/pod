@@ -2,7 +2,7 @@ use rusqlite::Transaction;
 
 use crate::error::Result;
 
-pub const LATEST_VERSION: u32 = 4;
+pub const LATEST_VERSION: u32 = 5;
 
 pub fn migrate(transaction: &Transaction<'_>, current: u32) -> Result<()> {
     if current < 1 {
@@ -20,6 +20,10 @@ pub fn migrate(transaction: &Transaction<'_>, current: u32) -> Result<()> {
     if current < 4 {
         transaction.execute_batch(MIGRATION_4)?;
         transaction.pragma_update(None, "user_version", 4)?;
+    }
+    if current < 5 {
+        transaction.execute_batch(MIGRATION_5)?;
+        transaction.pragma_update(None, "user_version", 5)?;
     }
     Ok(())
 }
@@ -280,4 +284,10 @@ CREATE INDEX IF NOT EXISTS dispatches_by_handle
     ON dispatches(assignee_handle, status, created_at);
 CREATE INDEX IF NOT EXISTS workers_by_pane ON workers(pane_id);
 CREATE INDEX IF NOT EXISTS workers_by_workspace ON workers(workspace_id);
+"#;
+
+/// Every tick looks for the workers that still hold a pane. Released rows are
+/// most of the table, and the others are named by their state.
+const MIGRATION_5: &str = r#"
+CREATE INDEX IF NOT EXISTS workers_by_terminal_state ON workers(terminal_state, dispatch_id);
 "#;

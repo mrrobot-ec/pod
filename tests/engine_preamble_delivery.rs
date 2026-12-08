@@ -265,3 +265,20 @@ fn a_kind_without_a_transcript_reader_keeps_herdrs_word_with_a_warning() {
         receipt.warnings
     );
 }
+
+/// The Dispatch stays `pending` while pod looks for proof, and a worker that
+/// has its brief may report at once (herdr 0.9.4 end to end: `pod ask` was
+/// refused `caller_fenced`). With no reader there is nothing to wait for.
+#[test]
+fn a_kind_without_a_transcript_reader_is_not_waited_for() {
+    let (mut env, run, task) = seeded();
+    env.engine.brief_proof_wait = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let receipt = start(&env, run, task, "pi");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(receipt.state, "ready", "{receipt:?}");
+}

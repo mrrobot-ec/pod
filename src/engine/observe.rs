@@ -457,7 +457,9 @@ pub(crate) fn spoke_since_dispatch(tx: &Tx<'_>, row: &dispatches::DispatchRow) -
 
 /// Whether the worker's latest message to the Run since it was dispatched is
 /// one pod refused. pod reports the refusal itself, and a worker whose
-/// `worker_done` was refused has finished, so its silence is no stall.
+/// `worker_done` was refused has finished, so its silence is no stall. An
+/// identity refusal of anything else is passed over: that worker was told to
+/// carry on, so it can still stall.
 pub(crate) fn last_message_refused(tx: &Tx<'_>, row: &dispatches::DispatchRow) -> Result<bool> {
     let Some(handle) = &row.assignee_handle else {
         return Ok(false);
@@ -466,6 +468,8 @@ pub(crate) fn last_message_refused(tx: &Tx<'_>, row: &dispatches::DispatchRow) -
         tx.0.query_row(
             "SELECT created_at, rejected_reason IS NOT NULL FROM messages
              WHERE mailbox = ?1 AND from_handle = ?2
+               AND (rejected_reason IS NOT 'worker_identity_changed'
+                    OR json_extract(payload, '$.outcome') IS NOT NULL)
              ORDER BY sequence DESC LIMIT 1",
             (format!("run:{}", row.run_id), handle),
             |found| Ok((found.get(0)?, found.get(1)?)),

@@ -38,6 +38,9 @@ struct Query {
     /// at run time.
     source: Option<&'static str>,
     sql: &'static str,
+    /// What `source` must hold: the statement itself, or the pieces the
+    /// source formats it from.
+    held: Vec<&'static str>,
     /// An index the plan must name, where a mere `SEARCH` would still walk
     /// most of a table.
     index: Option<&'static str>,
@@ -47,6 +50,11 @@ const OBSERVE: &str = include_str!("../src/engine/observe.rs");
 const WAKE: &str = include_str!("../src/engine/wake.rs");
 const STALL: &str = include_str!("../src/engine/stall.rs");
 const LIMITS: &str = include_str!("../src/engine/limits.rs");
+const FLEET: &str = include_str!("../src/engine/fleet.rs");
+const LIFECYCLE: &str = include_str!("../src/engine/lifecycle.rs");
+const LIVENESS: &str = include_str!("../src/engine/liveness.rs");
+const NOTICES: &str = include_str!("../src/engine/notices.rs");
+const RUNS: &str = include_str!("../src/engine/runs.rs");
 const BOARD: &str = include_str!("../src/board/mod.rs");
 const DELIVERIES: &str = include_str!("../src/store/rows/deliveries.rs");
 const DISPATCHES: &str = include_str!("../src/store/rows/dispatches.rs");
@@ -57,17 +65,35 @@ const WAKE_ATTEMPTS: &str = include_str!("../src/store/rows/wake_attempts.rs");
 const ARCHIVES: &str = include_str!("../src/store/rows/worker_archives.rs");
 const WORKERS: &str = include_str!("../src/store/rows/workers.rs");
 
+/// The shared start of `stall::reported_in`'s statements.
+const REPORTED_IN: &str = "SELECT EXISTS(SELECT 1 FROM messages
+         WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod'
+           AND json_extract(payload, '$.dispatch_id') = ?2";
+
+/// `fleet`'s filter for the workers that hold a pane.
+const LIVE: &str =
+    "w.terminal_state IN ('active','retained','reclaimable') AND w.pane_id IS NOT NULL";
+
 fn queries() -> Vec<Query> {
     let q = |name, source, sql, index| Query {
         name,
         source: Some(source),
         sql,
+        held: vec![sql],
+        index,
+    };
+    let formatted = |name, source, held: &[&'static str], sql, index| Query {
+        name,
+        source: Some(source),
+        sql,
+        held: held.to_vec(),
         index,
     };
     let built = |name, sql, index| Query {
         name,
         source: None,
         sql,
+        held: Vec::new(),
         index,
     };
     vec![
@@ -92,7 +118,8 @@ fn queries() -> Vec<Query> {
             OBSERVE,
             "SELECT COUNT(*) FROM messages
              WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod' AND read = 0
-               AND json_extract(payload, '$.dispatch_id') = ?2",
+               AND json_extract(payload, '$.dispatch_id') = ?2
+               AND json_extract(payload, '$.reason') IN ('approval','input')",
             None,
         ),
         q(
@@ -111,14 +138,41 @@ fn queries() -> Vec<Query> {
             Some("observations_by_dispatch_observed"),
         ),
         q(
-            "observe::stalled_escalation_at",
+            "observe::message_progress_at",
             OBSERVE,
             "SELECT created_at FROM messages
+                 WHERE run_id = ?1 AND from_handle = ?2 AND type != 'heartbeat'
+                   AND rejected_reason IS NULL
+                 ORDER BY created_at DESC, sequence DESC LIMIT 1",
+            Some("messages_by_run_sender"),
+        ),
+        q(
+            "observe::last_message_refused",
+            OBSERVE,
+            "SELECT created_at, rejected_reason IS NOT NULL FROM messages
+             WHERE mailbox = ?1 AND from_handle = ?2
+               AND (rejected_reason IS NOT 'worker_identity_changed'
+                    OR json_extract(payload, '$.outcome') IS NOT NULL)
+             ORDER BY sequence DESC LIMIT 1",
+            None,
+        ),
+        q(
+            "observe::open_report",
+            OBSERVE,
+            "SELECT json_extract(payload, '$.reason'), created_at FROM messages
              WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod'
                AND json_extract(payload, '$.dispatch_id') = ?2
-               AND json_extract(payload, '$.reason') = 'stalled'
+               AND json_extract(payload, '$.reason')
+                   IN ('not_started','idle','long_command','hung','stalled')
              ORDER BY sequence DESC LIMIT 1",
             Some("messages_escalations_by_dispatch"),
+        ),
+        q(
+            "observe::event_at",
+            OBSERVE,
+            "SELECT at FROM events WHERE run_id = ?1 AND dispatch_id = ?2 AND type = ?3
+             ORDER BY sequence DESC LIMIT 1",
+            None,
         ),
         q(
             "observe::unanswered questions",
@@ -205,22 +259,130 @@ fn queries() -> Vec<Query> {
                  ORDER BY at DESC, sequence DESC LIMIT 1), ''))",
             Some("events_by_consumed_mailbox"),
         ),
-        q(
-            "stall::reported_in",
+        formatted(
+            "stall::reported_in dispatch",
             STALL,
-            "SELECT EXISTS(SELECT 1 FROM messages
-             WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod'
-               AND json_extract(payload, '$.dispatch_id') = ?2
-               AND json_extract(payload, '$.reason') = 'stalled'
-               AND json_extract(payload, '$.since') = ?3)",
+            &[
+                REPORTED_IN,
+                "AND json_extract(payload, '$.reason') = ?3)",
+            ],
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod' AND json_extract(payload, '$.dispatch_id') = ?2 AND json_extract(payload, '$.reason') = ?3)",
             Some("messages_escalations_by_dispatch"),
+        ),
+        formatted(
+            "stall::reported_in since",
+            STALL,
+            &[
+                REPORTED_IN,
+                "AND json_extract(payload, '$.reason') IN ('idle','hung','stalled') AND json_extract(payload, '$.since') = ?3)",
+            ],
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod' AND json_extract(payload, '$.dispatch_id') = ?2 AND json_extract(payload, '$.reason') IN ('idle','hung','stalled') AND json_extract(payload, '$.since') = ?3)",
+            Some("messages_escalations_by_dispatch"),
+        ),
+        formatted(
+            "stall::reported_in command",
+            STALL,
+            &[
+                REPORTED_IN,
+                "AND json_extract(payload, '$.reason') = ?3 AND json_extract(payload, '$.pid') = ?4 AND json_extract(payload, '$.command') = ?5)",
+            ],
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE mailbox = ?1 AND type = 'escalation' AND from_handle = 'pod' AND json_extract(payload, '$.dispatch_id') = ?2 AND json_extract(payload, '$.reason') = ?3 AND json_extract(payload, '$.pid') = ?4 AND json_extract(payload, '$.command') = ?5)",
+            Some("messages_escalations_by_dispatch"),
+        ),
+        q(
+            "liveness::proven_present",
+            LIVENESS,
+            "SELECT EXISTS(SELECT 1 FROM observations
+             WHERE dispatch_id = ?1 AND presence = 'present')",
+            None,
+        ),
+        q(
+            "liveness::missing_markers",
+            LIVENESS,
+            "SELECT dispatch_id, type, at FROM events
+             WHERE run_id = ?1 AND type IN (?2, ?3) ORDER BY sequence",
+            None,
+        ),
+        q(
+            "liveness::release_vanished",
+            LIVENESS,
+            "SELECT w.dispatch_id, d.run_id, w.pane_id FROM workers w
+             JOIN dispatches d ON d.id = w.dispatch_id
+             WHERE w.pane_id IS NOT NULL AND w.state != 'stopping'
+               AND w.terminal_state IN ('active','reclaimable','retained','release_unknown')
+               AND d.status NOT IN ('pending','dispatched')",
+            Some("workers_by_terminal_state"),
+        ),
+        q(
+            "liveness::newer_under_name",
+            LIVENESS,
+            "SELECT created_at FROM dispatches WHERE assignee_handle = ?1 AND id != ?2",
+            Some("dispatches_by_handle"),
+        ),
+        formatted(
+            "fleet::live_by_run",
+            FLEET,
+            &[
+                LIVE,
+                "SELECT d.run_id, w.terminal_state, COUNT(*) FROM workers w
+                 JOIN dispatches d ON d.id = w.dispatch_id
+                 WHERE {LIVE} GROUP BY d.run_id, w.terminal_state",
+            ],
+            "SELECT d.run_id, w.terminal_state, COUNT(*) FROM workers w
+             JOIN dispatches d ON d.id = w.dispatch_id
+             WHERE w.terminal_state IN ('active','retained','reclaimable') AND w.pane_id IS NOT NULL
+             GROUP BY d.run_id, w.terminal_state",
+            Some("workers_by_terminal_state"),
+        ),
+        formatted(
+            "fleet::latest_live_run",
+            FLEET,
+            &[
+                LIVE,
+                "SELECT d.run_id FROM workers w JOIN dispatches d ON d.id = w.dispatch_id
+                 WHERE {LIVE} ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1",
+            ],
+            "SELECT d.run_id FROM workers w JOIN dispatches d ON d.id = w.dispatch_id
+             WHERE w.terminal_state IN ('active','retained','reclaimable') AND w.pane_id IS NOT NULL
+             ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1",
+            Some("workers_by_terminal_state"),
+        ),
+        q(
+            "notices::store_hourly",
+            NOTICES,
+            "SELECT EXISTS(SELECT 1 FROM messages
+             WHERE mailbox = ?1 AND from_handle = 'pod' AND type = 'escalation'
+               AND json_extract(payload, '$.reason') = ?2
+               AND json_extract(payload, '$.key') = ?3
+               AND created_at > ?4)",
+            None,
+        ),
+        q(
+            "runs::with_rebind_steps",
+            RUNS,
+            "SELECT r.id, r.objective, COUNT(*),
+                    MAX(r.updated_at, MAX(COALESCE(d.last_heartbeat_at, d.dispatched_at, d.created_at)))
+                    AS touched
+             FROM runs r JOIN dispatches d ON d.run_id = r.id AND d.status IN ('pending','dispatched')
+             GROUP BY r.id ORDER BY touched DESC LIMIT 3",
+            None,
+        ),
+        q(
+            "lifecycle::refuse_busy_worktree",
+            LIFECYCLE,
+            "SELECT dispatches.id, workers.worktree_path FROM dispatches
+             JOIN workers ON workers.dispatch_id = dispatches.id
+             WHERE dispatches.status IN ('pending', 'dispatched')
+               AND workers.worktree_path IS NOT NULL",
+            Some("dispatches_by_status_run"),
         ),
         q(
             "limits::active_workers",
             LIMITS,
             "SELECT COUNT(*) FROM workers JOIN dispatches ON dispatches.id = workers.dispatch_id
              WHERE workers.terminal_state = 'active' AND dispatches.status = 'dispatched'
-             AND (?1 IS NULL OR dispatches.agent_kind = ?1)",
+             AND (?1 IS NULL OR dispatches.agent_kind = ?1)
+             AND (?2 IS NULL OR dispatches.id <> ?2)",
             None,
         ),
         q(
@@ -549,9 +711,12 @@ fn guard_every_listed_statement_is_the_one_the_source_runs() {
     let missing: Vec<&str> = queries()
         .iter()
         .filter(|query| {
-            query
-                .source
-                .is_some_and(|source| !flat(source).contains(&flat(query.sql)))
+            query.source.is_some_and(|source| {
+                query
+                    .held
+                    .iter()
+                    .any(|held| !flat(source).contains(&flat(held)))
+            })
         })
         .map(|query| query.name)
         .collect();
@@ -610,7 +775,7 @@ fn indexes(connection: &rusqlite::Connection) -> Vec<String> {
 }
 
 #[test]
-fn a_version_3_store_migrates_to_4_with_indexes_and_keeps_its_rows() {
+fn a_version_3_store_migrates_with_indexes_and_keeps_its_rows() {
     let env = TestEnv::new();
     let connection = rusqlite::Connection::open(&env.engine.paths.db_path).unwrap();
     for name in indexes(&connection) {
@@ -642,7 +807,7 @@ fn a_version_3_store_migrates_to_4_with_indexes_and_keeps_its_rows() {
 
     let store = pod::Store::open(&env.engine.paths).unwrap();
 
-    assert_eq!(store.user_version().unwrap(), 4);
+    assert_eq!(store.user_version().unwrap(), 5);
     let connection = rusqlite::Connection::open(&env.engine.paths.db_path).unwrap();
     let names = indexes(&connection);
     for query in queries() {

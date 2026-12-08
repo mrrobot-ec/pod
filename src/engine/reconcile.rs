@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Engine, lifecycle, observe, wake};
+use crate::engine::{Engine, lifecycle, liveness, observe, wake};
 use crate::error::Result;
 use crate::herdr::{AgentStatus, HerdrEvent};
 use crate::ids::DispatchId;
@@ -20,6 +20,7 @@ pub struct ReconcileReport {
 /// Reconcile durable active Dispatches against herdr without inventing a task
 /// ending. A missing pane proves absence, not failure.
 pub fn startup(engine: &Engine) -> Result<ReconcileReport> {
+    lifecycle::end_abandoned_starts(engine)?;
     let active = engine.store.read(dispatches::list_active)?;
     let mut report = ReconcileReport::default();
     if active.is_empty() {
@@ -28,10 +29,13 @@ pub fn startup(engine: &Engine) -> Result<ReconcileReport> {
     let agents = engine.herdr.agent_list()?;
     for dispatch in active {
         report.inspected += 1;
-        let pane = engine
-            .store
-            .read(|tx| workers::get(tx, &dispatch.id))?
-            .and_then(|worker| worker.pane_id);
+        let worker = engine.store.read(|tx| workers::get(tx, &dispatch.id))?;
+        // A restored pane answers to a new ID: follow it before judging.
+        let moved = match &worker {
+            Some(worker) => liveness::follow_moved(engine, &dispatch, worker, &agents)?,
+            None => None,
+        };
+        let pane = moved.or_else(|| worker.and_then(|worker| worker.pane_id));
         // No recorded pane is no evidence either way (a start still in
         // progress), so it is not reported absent.
         let Some(pane_id) = pane else {

@@ -792,7 +792,7 @@ fn a_version_2_store_migrates_to_latest_with_a_budget_column() {
         .unwrap();
     drop(connection);
     let store = Store::open(&paths).unwrap();
-    assert_eq!(store.user_version().unwrap(), 4);
+    assert_eq!(store.user_version().unwrap(), 5);
     let columns: Vec<String> = store
         .read(|tx| {
             let mut statement = tx.0.prepare("PRAGMA table_info(runs)")?;

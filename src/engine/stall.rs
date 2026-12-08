@@ -13,7 +13,8 @@
 //! Progress is a transcript write or a message from the worker other than a
 //! heartbeat. Silences are reported once per episode. A worker that is gone
 //! or exited is [`liveness`](super::liveness)'s, never reported here, and
-//! neither is one whose latest message pod refused.
+//! neither is one whose latest message pod refused (see
+//! [`observe::last_message_refused`](super::observe) for what is passed over).
 
 use std::cell::OnceCell;
 

@@ -200,7 +200,7 @@ See [`store_access_denied`](#store_access_denied) below.
 
 ### A `worker_done` was rejected
 
-**Cause:** `worker_identity_changed` or `caller_fenced`. (A `worker_done` refused for a missing closure reason or target gets `closure_reason_required` or `closure_target_required` instead; the rejected report is stored as `status` but does not settle the Dispatch, so correct the flags and resend. A target pod cannot find is not refused: the report is accepted with a `warnings` entry.) The message is still stored, rewritten to a `status` message with priority `high` and a `rejected_reason`, and delivered to you.
+**Cause:** `worker_identity_changed` or `caller_fenced`. A `Refused report` escalation from `pod` holds the whole report and the commands that record it by hand. (A worker refused `worker_identity_changed` was told to carry on. A `worker_done` refused for a missing closure reason or target gets `closure_reason_required` or `closure_target_required` instead; the rejected report is stored as `status` but does not settle the Dispatch, so correct the flags and resend. A target pod cannot find is not refused: the report is accepted with a `warnings` entry.) The message is still stored, rewritten to a `status` message with priority `high` and a `rejected_reason`, and delivered to you.
 
 **Fix:** Read the rejected message in `pod check`. Inspect the worker with `worker-show` and `worker-read`. If the work is real, accept it by hand-checking and use `task-update` after the worker is stopped (guards apply), or retry the Task.
 

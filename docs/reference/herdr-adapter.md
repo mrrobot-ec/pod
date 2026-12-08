@@ -174,7 +174,10 @@ Observed against an isolated `herdr server` (own `HOME`,
     becomes `stopped` instead (state machines W10). `worker-retain` does not
     mark it: a retained worker is kept until released, not taken over.
     Stop and release never close a user-owned pane, and the worker stays
-    `reclaimable` until `worker-release` accounts for it.
+    `reclaimable` until `worker-release` accounts for it. A moved pane gets a
+    new pane ID and keeps its agent name (seen on an isolated 0.9.4, as is the
+    unchanged terminal ID), so pod looks the name up before it calls a pane
+    gone, and a followed move clears that mark.
 11. **Scripted pi input.** On a real isolated 0.9.3
     pane, `recent_unwrapped` dropped a middle segment from one long echoed
     shell-input line even though the process received the complete paste.

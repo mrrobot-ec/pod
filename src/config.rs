@@ -70,7 +70,7 @@ impl Default for Defaults {
             nested_depth_max: 1,
             heartbeat_minutes: 5,
             stall_minutes: 8,
-            launch_prompt_wait_ms: 120_000,
+            launch_prompt_wait_ms: 60_000,
             start_grace_minutes: 3,
             long_command_minutes: 45,
             live_workers_warn: 20,

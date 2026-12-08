@@ -348,20 +348,60 @@ fn a_gone_or_exited_worker_is_never_called_stalled() {
 }
 
 /// A refused lifecycle message, as pod stores it: a `status` row from the
-/// worker with the reason it was refused.
-fn refused_report(env: &TestEnv, worker: &Seeded) {
+/// worker with the reason it was refused. A `worker_done` keeps its outcome.
+fn refused(env: &TestEnv, worker: &Seeded, code: &str, payload: &str) {
     message_from(env, worker, "status");
     env.engine
         .store
         .tx(|tx| {
             tx.0.execute(
-                "UPDATE messages SET rejected_reason = 'worker_identity_changed'
+                "UPDATE messages SET rejected_reason = ?1, payload = ?2
                  WHERE sequence = (SELECT MAX(sequence) FROM messages)",
-                [],
+                [code, payload],
             )?;
             Ok(())
         })
         .unwrap();
+}
+
+fn refused_report(env: &TestEnv, worker: &Seeded) {
+    refused(
+        env,
+        worker,
+        "worker_identity_changed",
+        r#"{"outcome":"succeeded"}"#,
+    );
+}
+
+fn refused_heartbeat(env: &TestEnv, worker: &Seeded) {
+    refused(
+        env,
+        worker,
+        "worker_identity_changed",
+        r#"{"phase":"implementing"}"#,
+    );
+}
+
+#[test]
+fn a_worker_told_to_carry_on_is_still_watched() {
+    // An identity refusal tells the worker to carry on, so it can still hang.
+    let (env, worker, _) = setup();
+    give_transcript(&env, &worker, 0);
+    advance_minutes(&env, 1);
+    refused_heartbeat(&env, &worker);
+    advance_minutes(&env, 9);
+    sweep(&env);
+    assert_eq!(reasons(&env), ["idle"]);
+
+    // Its refused report still means it finished, whatever follows.
+    let (env, worker, _) = setup();
+    give_transcript(&env, &worker, 0);
+    advance_minutes(&env, 1);
+    refused_report(&env, &worker);
+    refused_heartbeat(&env, &worker);
+    advance_minutes(&env, 30);
+    sweep(&env);
+    assert!(pod_escalations(&env).is_empty(), "{:?}", subjects(&env));
 }
 
 #[test]

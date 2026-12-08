@@ -3,7 +3,9 @@
 //! ends it: herdr's hook events are lost when herdr or the machine crashes
 //! (seen live: Dispatches still `dispatched` five weeks later, escalating
 //! all day). The tick ends them with herdr's answer of this moment, never
-//! with an old observation.
+//! with an old observation. A pane ID herdr no longer has is not enough on
+//! its own: a moved or restored pane answers to a new one, so the worker is
+//! looked for by name first, and a loss must be seen on two ticks.
 
 use std::collections::BTreeMap;
 
@@ -17,8 +19,9 @@ use crate::ids::{DispatchId, MessageId, RunId};
 use crate::store::Tx;
 use crate::store::rows::{dispatches, events, messages, tasks, workers};
 
-/// How long an agent must stay missing, over two ticks, before its exit
-/// counts: a start or a restart in the pane is not an exit.
+/// How long an agent or its pane must stay missing, over two ticks, before it
+/// counts: a start or a restart in the pane is not an exit, and a herdr
+/// restart or a brief gap is not a closed pane.
 const EXIT_CONFIRM: Duration = Duration::seconds(30);
 /// Without progress for this long, a dead Dispatch was abandoned long ago:
 /// one summary covers all of them.
@@ -69,7 +72,9 @@ pub fn end_dead(engine: &Engine, run: &RunId, agents: &[AgentInfo]) -> Result<Ve
             continue;
         };
         let marker = missing_since.remove(&row.id);
-        if agents.iter().any(|agent| agent.pane_id == pane) {
+        if follow_moved(engine, &row, &worker, agents)?.is_some()
+            || agents.iter().any(|agent| agent.pane_id == pane)
+        {
             if marker.is_some() {
                 mark(engine, &row, AGENT_SEEN)?;
             }
@@ -84,19 +89,18 @@ pub fn end_dead(engine: &Engine, run: &RunId, agents: &[AgentInfo]) -> Result<Ve
                     }
                     continue;
                 }
-                match marker {
-                    Some(since) if now.signed_duration_since(since) >= EXIT_CONFIRM => {
-                        Death::AgentExited
-                    }
-                    Some(_) => continue,
-                    None => {
-                        mark(engine, &row, AGENT_MISSING)?;
-                        continue;
-                    }
-                }
+                Death::AgentExited
             }
             Err(_) => continue,
         };
+        match marker {
+            Some(since) if now.signed_duration_since(since) >= EXIT_CONFIRM => {}
+            Some(_) => continue,
+            None => {
+                mark(engine, &row, AGENT_MISSING)?;
+                continue;
+            }
+        }
         let last_progress = last_progress(engine, &row)?;
         dead.push(Dead {
             row,
@@ -127,6 +131,106 @@ pub fn end_dead(engine: &Engine, run: &RunId, agents: &[AgentInfo]) -> Result<Ve
     Ok(stored)
 }
 
+/// herdr pane IDs carry the workspace (`w7:p3R`), so a pane moved to another
+/// workspace, or restored after a herdr restart, answers to a new one. A
+/// worker's herdr agent name is its handle: an agent of that name in another
+/// pane is the same worker. Records where it is now and returns the new pane.
+pub(crate) fn follow_moved(
+    engine: &Engine,
+    row: &dispatches::DispatchRow,
+    worker: &workers::WorkerRow,
+    agents: &[AgentInfo],
+) -> Result<Option<String>> {
+    let (Some(handle), Some(old)) = (row.assignee_handle.as_deref(), worker.pane_id.as_deref())
+    else {
+        return Ok(None);
+    };
+    let Some(agent) = agents
+        .iter()
+        .find(|agent| agent.name == handle && agent.pane_id != old)
+    else {
+        return Ok(None);
+    };
+    // herdr reads `unknown` for an agent run under a command alias.
+    if agent.kind != "unknown"
+        && row
+            .agent_kind
+            .as_deref()
+            .is_some_and(|kind| kind != agent.kind)
+    {
+        return Ok(None);
+    }
+    let place = engine.herdr.pane_get(&agent.pane_id).ok().flatten();
+    let now = engine.clock.now();
+    let moved = engine.store.tx(|tx| {
+        // A closed worker's name is free again: a newer Dispatch under it,
+        // or one working in that pane, owns the agent found there.
+        if newer_under_name(tx, row, handle)? || pane_taken(tx, &row.id, &agent.pane_id)? {
+            return Ok(false);
+        }
+        let id = &row.id;
+        workers::update_pane_id(tx, id, Some(&agent.pane_id))?;
+        // The old tab may now hold someone else's pane: release closes only
+        // the worker's pane from here on.
+        workers::update_tab_id(tx, id, None)?;
+        if let Some(place) = &place {
+            workers::update_workspace_id(tx, id, Some(&place.workspace_id))?;
+            if dispatches::active_for_terminal(tx, &place.terminal_id)?
+                .is_none_or(|holder| holder.id == *id)
+            {
+                workers::update_terminal_id(tx, id, Some(&place.terminal_id))?;
+                dispatches::update_assignee_terminal_id(tx, id, Some(&place.terminal_id))?;
+            }
+        }
+        // A hook that saw the old ID close took it for a person's doing.
+        if worker.user_owned_reason.as_deref() == Some("pane_closed_outside_pod") {
+            workers::update_user_owned(tx, id, false, None)?;
+        }
+        workers::update_updated_at(tx, id, now)?;
+        events::append(
+            tx,
+            &events::EventRow {
+                sequence: None,
+                run_id: row.run_id.clone(),
+                at: now,
+                r#type: "worker.moved".into(),
+                task_id: Some(row.task_id.clone()),
+                dispatch_id: Some(id.clone()),
+                actor: "pod".into(),
+                detail: Some(json!({"from": old, "to": agent.pane_id})),
+            },
+        )?;
+        Ok(true)
+    })?;
+    Ok(moved.then(|| agent.pane_id.clone()))
+}
+
+fn newer_under_name(tx: &Tx<'_>, row: &dispatches::DispatchRow, handle: &str) -> Result<bool> {
+    let mut statement =
+        tx.0.prepare("SELECT created_at FROM dispatches WHERE assignee_handle = ?1 AND id != ?2")?;
+    let created = statement
+        .query_map((handle, row.id.as_str()), |found| found.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for at in created {
+        if observe::parse_time(&at)? > row.created_at {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn pane_taken(tx: &Tx<'_>, dispatch: &DispatchId, pane: &str) -> Result<bool> {
+    for worker in workers::list_by_pane(tx, pane)? {
+        if worker.dispatch_id != *dispatch
+            && dispatches::get(tx, &worker.dispatch_id)?
+                .is_some_and(|row| matches!(row.status.as_str(), "pending" | "dispatched"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Releases the settled workers of every Run whose pane no longer exists:
 /// there is nothing left to close, and the rows would count as live forever.
 pub fn release_vanished(engine: &Engine, agents: &[AgentInfo]) -> Result<usize> {
@@ -144,10 +248,23 @@ pub fn release_vanished(engine: &Engine, agents: &[AgentInfo]) -> Result<usize> 
     })?;
     let mut gone = Vec::new();
     for (dispatch, run, pane) in settled {
-        if !agents.iter().any(|agent| agent.pane_id == pane)
-            && matches!(engine.herdr.pane_get(&pane), Ok(None))
+        if agents.iter().any(|agent| agent.pane_id == pane) {
+            continue;
+        }
+        let dispatch = dispatch.parse::<DispatchId>()?;
+        let found = engine.store.read(|tx| {
+            Ok((
+                dispatches::get(tx, &dispatch)?,
+                workers::get(tx, &dispatch)?,
+            ))
+        })?;
+        if let (Some(row), Some(worker)) = found
+            && follow_moved(engine, &row, &worker, agents)?.is_some()
         {
-            gone.push((dispatch.parse::<DispatchId>()?, run.parse::<RunId>()?));
+            continue;
+        }
+        if matches!(engine.herdr.pane_get(&pane), Ok(None)) {
+            gone.push((dispatch, run.parse::<RunId>()?));
         }
     }
     if gone.is_empty() {

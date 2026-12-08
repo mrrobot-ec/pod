@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{Launch, launch_argv};
+use crate::engine::waiting::StateLock;
 use crate::engine::{Engine, questions, tasks};
 use crate::error::{ErrorCode, PodError, Result};
 use crate::herdr::{AgentInfo, AgentStatus, PaneInfo};
@@ -281,6 +282,108 @@ pub struct WorkerList {
     pub counts: std::collections::BTreeMap<String, usize>,
 }
 
+/// Held by the process starting a Dispatch, from before its row exists until
+/// the start has settled it. The OS releases the lock however that process
+/// ends, so an unlocked lock file beside a `pending` Dispatch proves its start
+/// was killed (a coordinator's tool timeout, a closed pane, a crash).
+#[must_use]
+struct StartLock {
+    path: PathBuf,
+    _held: StateLock,
+}
+
+fn start_lock_path(paths: &Paths, dispatch: &DispatchId) -> PathBuf {
+    paths.state_dir.join(format!("start-{dispatch}.lock"))
+}
+
+impl StartLock {
+    fn acquire(paths: &Paths, dispatch: &DispatchId) -> Result<Self> {
+        let path = start_lock_path(paths, dispatch);
+        match StateLock::try_acquire(&path) {
+            Ok(Some(held)) => Ok(Self { path, _held: held }),
+            Ok(None) => Err(PodError::store(format!(
+                "the start lock {} is already held",
+                path.display()
+            ))),
+            Err(error) => Err(PodError::store(format!(
+                "could not lock {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Removes the file once the Dispatch is no longer `pending`. A start that
+    /// returns without settling it leaves the file for the next tick.
+    fn finish(self, engine: &Engine, dispatch: &DispatchId) {
+        let settled = engine
+            .store
+            .read(|tx| dispatches::get(tx, dispatch))
+            .is_ok_and(|row| row.is_none_or(|row| row.status != "pending"));
+        if settled {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Fails every `pending` Dispatch whose starting process ended without
+/// settling it, as any failed start is: nothing else would ever end it. A
+/// Dispatch with no lock file, or one still held, is left alone.
+pub fn end_abandoned_starts(engine: &Engine) -> Result<usize> {
+    let pending: Vec<_> = engine
+        .store
+        .read(dispatches::list_active)?
+        .into_iter()
+        .filter(|row| row.status == "pending")
+        .collect();
+    let mut ended = 0;
+    for row in pending {
+        let path = start_lock_path(&engine.paths, &row.id);
+        // A file nobody can test proves nothing either.
+        if !path.exists() || StateLock::is_held(&path).unwrap_or(true) {
+            continue;
+        }
+        let Some(worker) = engine.store.read(|tx| workers::get(tx, &row.id))? else {
+            continue;
+        };
+        let stage = worker.stage.clone().unwrap_or_else(|| "preflight".into());
+        let reused = worker.placement.as_ref().and_then(Value::as_str) == Some("reused");
+        let pane_created = worker.pane_id.is_some() && (worker.owns_pane || reused);
+        let mut reason = format!(
+            "the pod process starting this worker ended before the start finished, at stage {stage} (a tool timeout that killed worker-start is the usual cause)"
+        );
+        if matches!(stage.as_str(), "inject" | "record") {
+            reason
+                .push_str("; read the pane before a restart, since the brief may already be typed");
+        }
+        let handle = row
+            .assignee_handle
+            .clone()
+            .unwrap_or_else(|| row.id.to_string());
+        let reported = settle_failed_start(
+            engine,
+            &EndedStart {
+                run: &row.run_id,
+                task: &row.task_id,
+                dispatch: &row.id,
+                handle: &handle,
+                stage: &stage,
+                pane_created,
+                reason: &reason,
+            },
+            &worker,
+        )?;
+        if reported {
+            ended += 1;
+            let residual = residual_resources(&worker, pane_created);
+            engine
+                .store
+                .tx(|tx| workers::update_residual_resources(tx, &row.id, Some(&json!(residual))))?;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    Ok(ended)
+}
+
 pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> {
     start(engine, input, None)
 }
@@ -333,6 +436,8 @@ fn start(
     if depth > engine.config.defaults.nested_depth_max {
         return Err(depth_exceeded());
     }
+    // A killed start must not hold its Task against this one.
+    end_abandoned_starts(engine)?;
     // Resolve the agent before any write, so a bad name creates no Task.
     let launch = input
         .agent
@@ -464,7 +569,7 @@ fn start(
             handle_for(requested_name, place, &existing_handles)
         }
     };
-    insert_starting(
+    let lock = insert_starting(
         engine,
         &run.id,
         &task.id,
@@ -514,6 +619,7 @@ fn start(
         }
         Err(failure) => failed_start(engine, frame, failure),
     };
+    lock.finish(engine, &dispatch_id);
     receipt.map(|mut receipt| {
         receipt.warnings.extend(budget_warning);
         receipt
@@ -1050,8 +1156,9 @@ fn insert_starting(
     failure_count: u32,
     now: DateTime<Utc>,
     claim: Claim<'_>,
-) -> Result<()> {
-    engine.store.tx(|tx| {
+) -> Result<StartLock> {
+    let lock = StartLock::acquire(&engine.paths, dispatch)?;
+    let inserted = engine.store.tx(|tx| {
         // Checked again in the writing transaction, so two starts at once
         // cannot both take the worktree.
         if let Some(path) = claim.path.filter(|_| !claim.shared) {
@@ -1114,7 +1221,14 @@ fn insert_starting(
             },
         )?;
         Ok(())
-    })
+    });
+    match inserted {
+        Ok(()) => Ok(lock),
+        Err(error) => {
+            lock.finish(engine, dispatch);
+            Err(error)
+        }
+    }
 }
 
 fn record_placement(engine: &Engine, dispatch: &DispatchId, placement: &Placement) -> Result<()> {
@@ -1462,8 +1576,7 @@ fn failed_start(
         pane_created,
         error,
     } = failure;
-    let (run, task, dispatch, handle) = (frame.run, frame.task, frame.dispatch, frame.handle);
-    let now = engine.clock.now();
+    let dispatch = frame.dispatch;
     // Every failed start has a reason, whatever herdr said.
     let reason = if error.message.trim().is_empty() {
         format!("start failed at stage {stage} and herdr gave no detail")
@@ -1474,6 +1587,72 @@ fn failed_start(
         .store
         .read(|tx| workers::get(tx, dispatch))?
         .expect("worker exists");
+    let restartable = worker.worktree_path.is_some();
+    let reported = settle_failed_start(
+        engine,
+        &EndedStart {
+            run: frame.run,
+            task: frame.task,
+            dispatch,
+            handle: frame.handle,
+            stage,
+            pane_created,
+            reason: &reason,
+        },
+        &worker,
+    )?;
+    let (mut receipt, worker) = frame.receipt(engine)?;
+    receipt.state = "failed".into();
+    receipt.stage = stage.into();
+    receipt.failed_stage = Some(stage.into());
+    receipt.last_error.get_or_insert(reason);
+    receipt.residual_resources = residual_resources(&worker, pane_created);
+    if pane_created {
+        receipt.next_commands = vec![
+            pod_command("worker-release", dispatch),
+            pod_command("worker-show", dispatch),
+        ];
+    }
+    if reported && restartable {
+        receipt
+            .next_commands
+            .push(pod_command("worker-restart", dispatch));
+    }
+    engine.store.tx(|tx| {
+        workers::update_residual_resources(tx, dispatch, Some(&json!(receipt.residual_resources)))
+    })?;
+    Ok(receipt)
+}
+
+/// A start that ended without reaching `dispatched`.
+struct EndedStart<'a> {
+    run: &'a RunId,
+    task: &'a TaskId,
+    dispatch: &'a DispatchId,
+    handle: &'a str,
+    stage: &'a str,
+    /// A worker pane is left behind for `worker-release`.
+    pane_created: bool,
+    reason: &'a str,
+}
+
+/// Records a failed start and its escalation, and returns whether this call
+/// ended it (`false`: another ending got there first).
+fn settle_failed_start(
+    engine: &Engine,
+    ended: &EndedStart<'_>,
+    worker: &workers::WorkerRow,
+) -> Result<bool> {
+    let EndedStart {
+        run,
+        task,
+        dispatch,
+        handle,
+        stage,
+        pane_created,
+        reason,
+    } = *ended;
+    let now = engine.clock.now();
     let pane = worker.pane_id.clone().filter(|_| pane_created);
     let screen = pane
         .as_deref()
@@ -1497,12 +1676,12 @@ fn failed_start(
         let status = if broken { "circuit_broken" } else { "failed" };
         dispatches::update_status(tx, dispatch, status)?;
         dispatches::update_failure_count(tx, dispatch, next)?;
-        dispatches::update_last_failure(tx, dispatch, Some(&reason))?;
+        dispatches::update_last_failure(tx, dispatch, Some(reason))?;
         dispatches::update_completed_at(tx, dispatch, Some(now))?;
         task_rows::update_status(tx, task, if broken { "failed" } else { "ready" })?;
         workers::update_state(tx, dispatch, "failed")?;
         workers::update_stage(tx, dispatch, Some(stage))?;
-        workers::update_last_error(tx, dispatch, Some(&reason))?;
+        workers::update_last_error(tx, dispatch, Some(reason))?;
         // R3: a pane left behind needs accounting. Without one there is
         // nothing to reclaim, and an `active` row would read as a live worker.
         workers::update_terminal_state(
@@ -1537,7 +1716,7 @@ fn failed_start(
                 dispatch,
                 handle,
                 stage,
-                reason: &reason,
+                reason,
                 pane: pane.as_deref(),
                 screen: screen.as_deref(),
                 restartable: restartable && !broken,
@@ -1547,27 +1726,7 @@ fn failed_start(
     })?;
     let mailboxes = reported.then(|| format!("run:{run}"));
     engine.after_commit(run, mailboxes.as_slice())?;
-    let (mut receipt, worker) = frame.receipt(engine)?;
-    receipt.state = "failed".into();
-    receipt.stage = stage.into();
-    receipt.failed_stage = Some(stage.into());
-    receipt.last_error.get_or_insert(reason);
-    receipt.residual_resources = residual_resources(&worker, pane_created);
-    if pane_created {
-        receipt.next_commands = vec![
-            pod_command("worker-release", dispatch),
-            pod_command("worker-show", dispatch),
-        ];
-    }
-    if reported && restartable {
-        receipt
-            .next_commands
-            .push(pod_command("worker-restart", dispatch));
-    }
-    engine.store.tx(|tx| {
-        workers::update_residual_resources(tx, dispatch, Some(&json!(receipt.residual_resources)))
-    })?;
-    Ok(receipt)
+    Ok(reported)
 }
 
 struct FailedLaunch<'a> {
@@ -1736,7 +1895,7 @@ fn reuse_start(
         args: Vec::new(),
         table: None,
     };
-    insert_starting(
+    let lock = insert_starting(
         engine,
         run,
         &task.id,
@@ -1801,13 +1960,15 @@ fn reuse_start(
         setup: SetupReport::reused(),
         timeout_ms,
     };
-    match reused {
+    let receipt = match reused {
         Ok(outcome) => {
             engine.after_commit(run, &[])?;
             started_receipt(engine, frame, outcome)
         }
         Err(failure) => failed_start(engine, frame, failure),
-    }
+    };
+    lock.finish(engine, dispatch);
+    receipt
 }
 
 fn preamble_for(
@@ -2040,6 +2201,7 @@ pub fn dispatch(
     return_preamble: bool,
 ) -> Result<DispatchReceipt> {
     let caller = require_caller(engine)?;
+    end_abandoned_starts(engine)?;
     let task = engine.store.read(|tx| {
         tasks::startable(tx, task_id, None)?;
         tasks::get(tx, task_id)?.ok_or_else(|| task_not_found(task_id))
@@ -2094,7 +2256,7 @@ pub fn dispatch(
     let count = engine
         .store
         .read(|tx| dispatches::max_failure_count_for_task(tx, &task.id))?;
-    insert_starting(
+    let lock = insert_starting(
         engine,
         &task.run_id,
         &task.id,
@@ -2180,6 +2342,7 @@ pub fn dispatch(
             Some("failed".into())
         }
     };
+    lock.finish(engine, &id);
     let row = engine
         .store
         .read(|tx| dispatches::get(tx, &id))?
@@ -2196,17 +2359,27 @@ pub fn dispatch(
 }
 
 pub fn stop(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> {
-    finish_by_coordinator(engine, dispatch, true)
+    finish_by_coordinator(engine, dispatch, true, Fence::Canceled)
 }
 
 pub fn abandon(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> {
-    finish_by_coordinator(engine, dispatch, false)
+    finish_by_coordinator(engine, dispatch, false, Fence::Canceled)
 }
 
-/// `worker-restart`: stops the Dispatch exactly as `worker-stop` does, then
-/// starts a new worker for the same Task with the same launch options in the
-/// same folder, in a new pane. Everything that can refuse is checked before
-/// the stop, so a refusal leaves the old worker running.
+/// Why the coordinator ends an active Dispatch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Fence {
+    /// `worker-stop` and `worker-abandon`: the attempt failed.
+    Canceled,
+    /// `worker-restart`: another attempt replaces this one, so nothing failed.
+    Superseded,
+}
+
+/// `worker-restart`: closes the Dispatch's pane as `worker-stop` does but
+/// ends it `superseded`, which is no failure, then starts a new worker for
+/// the same Task with the same launch options in the same folder, in a new
+/// pane. Everything that can refuse is checked before the stop, so a refusal
+/// leaves the old worker running.
 pub fn restart(
     engine: &Engine,
     dispatch: &DispatchId,
@@ -2258,10 +2431,10 @@ pub fn restart(
             ),
         );
     }
-    if attempt.status == "circuit_broken" || (was_active && failures + 1 >= 3) {
+    if attempt.status == "circuit_broken" {
         return refuse(
             format!(
-                "Task {task_id} has {failures} failed attempts; a restart would pass the circuit breaker"
+                "Task {task_id} has {failures} failed attempts and its circuit breaker is open"
             ),
             &by_hand,
         );
@@ -2382,7 +2555,7 @@ pub fn restart(
 
     let old = attempt.assignee_handle.clone().unwrap_or_default();
     if was_active || worker.state == "stop_unknown" {
-        let stopped = stop(engine, dispatch)?;
+        let stopped = finish_by_coordinator(engine, dispatch, true, Fence::Superseded)?;
         if stopped.outcome == "stop_unknown" {
             return Err(PodError::new(
                 ErrorCode::HerdrError,
@@ -2444,6 +2617,11 @@ pub fn restart(
         allow_shared_worktree: was_active,
     };
     let mut receipt = start(engine, input, Some(dispatch))?;
+    if was_active {
+        engine.store.tx(|tx| {
+            dispatches::update_termination_target(tx, dispatch, Some(receipt.dispatch_id.as_str()))
+        })?;
+    }
     receipt.warnings.extend(warnings);
     Ok(receipt)
 }
@@ -2465,15 +2643,17 @@ fn restart_handle(old: &str, live: &[String]) -> String {
         .expect("an unbounded counter finds a free handle")
 }
 
-/// `worker-stop` (`close_pane`) and `worker-abandon`. An active Dispatch is
-/// fenced: recorded `failed` (or `circuit_broken`) with `canceled`, counting
-/// toward the breaker (state machines D8). An accepted ending is never
+/// `worker-stop` (`close_pane`), `worker-abandon`, and the stop inside
+/// `worker-restart`. An active Dispatch is fenced: `canceled` is recorded
+/// `failed` (or `circuit_broken`) and counts toward the breaker (state
+/// machines D8); `superseded` counts nothing (D11). An accepted ending is never
 /// overwritten, and a settled worker's row is left as it is, except that a
 /// `stop_unknown` stop retries its close (W7).
 fn finish_by_coordinator(
     engine: &Engine,
     dispatch: &DispatchId,
     close_pane: bool,
+    why: Fence,
 ) -> Result<WorkerReceipt> {
     let (before, worker_before) = require_worker(engine, dispatch)?;
     let active = matches!(before.status.as_str(), "pending" | "dispatched");
@@ -2491,7 +2671,7 @@ fn finish_by_coordinator(
     let now = engine.clock.now();
     engine.store.tx(|tx| {
         if active {
-            fence_canceled(tx, now, &before)?;
+            fence(tx, now, &before, why)?;
             questions::close_questions_for_dispatch(tx, now, dispatch)?;
         }
         workers::update_state(
@@ -2549,24 +2729,30 @@ fn finish_by_coordinator(
     receipt(engine, dispatch, closed, Vec::new(), left, outcome)
 }
 
-/// Ends an active Dispatch as `canceled` by the coordinator. Unlike a worker's
-/// own `worker_done --reason canceled`, a fence counts toward the breaker.
-fn fence_canceled(
+/// Ends an active Dispatch by the coordinator's act. Unlike a worker's own
+/// `worker_done --reason canceled`, a `canceled` fence counts toward the
+/// breaker.
+fn fence(
     tx: &crate::store::Tx<'_>,
     now: DateTime<Utc>,
     attempt: &dispatches::DispatchRow,
+    why: Fence,
 ) -> Result<()> {
-    let next = dispatches::max_failure_count_for_task(tx, &attempt.task_id)? + 1;
-    let (status, task_status) = if next >= 3 {
+    let count = dispatches::max_failure_count_for_task(tx, &attempt.task_id)?;
+    let (reason, next, note) = match why {
+        Fence::Canceled => ("canceled", count + 1, "canceled"),
+        Fence::Superseded => ("superseded", count, "superseded by worker-restart"),
+    };
+    let (status, task_status) = if why == Fence::Canceled && next >= 3 {
         ("circuit_broken", "failed")
     } else {
         ("failed", "ready")
     };
-    if !dispatches::fence(tx, &attempt.id, status, "canceled", now)? {
+    if !dispatches::fence(tx, &attempt.id, status, reason, now)? {
         return Ok(());
     }
     dispatches::update_failure_count(tx, &attempt.id, next)?;
-    dispatches::update_last_failure(tx, &attempt.id, Some("canceled"))?;
+    dispatches::update_last_failure(tx, &attempt.id, Some(note))?;
     task_rows::update_status(tx, &attempt.task_id, task_status)?;
     events::append(
         tx,
@@ -2579,7 +2765,7 @@ fn fence_canceled(
             dispatch_id: Some(attempt.id.clone()),
             actor: "pod".into(),
             detail: Some(
-                json!({"termination_reason": "canceled", "termination_target": null, "dispatch_status": status, "task_status": task_status}),
+                json!({"termination_reason": reason, "termination_target": null, "dispatch_status": status, "task_status": task_status}),
             ),
         },
     )
@@ -2780,7 +2966,7 @@ pub fn release(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> 
         Some("pane_not_created_by_pod")
     } else if taken_over(&worker) {
         Some("user_taken_over")
-    } else if worker.pane_id.is_none() || worker.tab_id.is_none() {
+    } else if worker.pane_id.is_none() {
         Some("no_worker_pane")
     } else if worker.setup_pane_id.is_some() && worker.setup_pane_id == worker.pane_id {
         Some("setup_pane")
@@ -2807,16 +2993,23 @@ pub fn release(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> 
             "released"
         }
         None => {
-            let tab = worker.tab_id.as_deref().expect("checked");
             let pane = worker.pane_id.as_deref().expect("checked");
             // The tab goes only while the worker's pane is all it holds; a
             // pane a person split into it stays, so only pod's pane closes.
-            let closed = match engine.herdr.tab_pane_count(tab) {
-                Ok(Some(count)) if count <= 1 => engine
+            // A pane that moved has no tab on record.
+            let sole = match worker.tab_id.as_deref() {
+                Some(tab) => engine
+                    .herdr
+                    .tab_pane_count(tab)
+                    .map(|count| count.filter(|count| *count <= 1).map(|_| tab)),
+                None => Ok(None),
+            };
+            let closed = match sole {
+                Ok(Some(tab)) => engine
                     .herdr
                     .tab_close(tab)
                     .map(|()| closed_tabs.push(tab.to_owned())),
-                Ok(_) => engine
+                Ok(None) => engine
                     .herdr
                     .pane_close(pane)
                     .map(|()| closed_panes.push(pane.to_owned())),
