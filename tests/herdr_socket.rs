@@ -587,7 +587,7 @@ fn socket_tab_create_sends_env_and_metadata_clears_with_null() {
     });
     let herdr = SocketHerdr::connect(server.path()).expect("connect socket client");
     let created = herdr
-        .workspace_create(Path::new("/home/me/monaco"), "monaco")
+        .workspace_create(Path::new("/home/me/monaco"), "monaco", &[("K", "v")])
         .expect("workspace created");
     assert_eq!(created.workspace_id, "w_4");
     assert_eq!(created.tab.tab_id, "t_4");
@@ -596,7 +596,7 @@ fn socket_tab_create_sends_env_and_metadata_clears_with_null() {
     assert_eq!(request["method"], "workspace.create");
     assert_eq!(
         request["params"],
-        json!({"cwd": "/home/me/monaco", "label": "monaco", "focus": false})
+        json!({"cwd": "/home/me/monaco", "label": "monaco", "focus": false, "env": {"K": "v"}})
     );
 
     // herdr answers tab.rename with the renamed tab, not a bare ok.

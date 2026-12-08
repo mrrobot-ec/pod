@@ -294,8 +294,15 @@ fn begin_prompt_episode(
     let pane = workers::get(tx, dispatch)?
         .and_then(|worker| worker.pane_id)
         .unwrap_or_else(|| "unknown".into());
+    // A `pending` Dispatch is still launching: pod holds the brief and types
+    // it itself, so a hand-typed copy would start work pod then fences.
+    let launching = if row.status == "pending" {
+        " pod has not delivered the brief yet and types it itself once the prompt is answered: do not type the brief."
+    } else {
+        ""
+    };
     let mut body = format!(
-        "Worker {handle} is waiting on a prompt that a person must answer; pod never answers it. Last screen lines:"
+        "Worker {handle} is waiting on a prompt that a person must answer; pod never answers it.{launching} Last screen lines:"
     );
     if let Some(tail) = screen.map(screen_tail).filter(|tail| !tail.is_empty()) {
         body.push('\n');

@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::transcripts::{self, BriefProof};
 use crate::engine::waiting::StateLock;
-use crate::engine::{Engine, observe};
+use crate::engine::{Engine, observe, reconcile};
 use crate::error::{ErrorCode, Result};
 use crate::herdr::{AgentInfo, AgentStatus, Herdr, PromptOutcome};
 use crate::ids::DispatchId;
-use crate::store::rows::workers;
+use crate::store::rows::{dispatches, workers};
 
 const FRESH_SECONDS: i64 = 15;
 /// How long the paste fallback waits for a detected agent to draw an empty
@@ -22,6 +22,8 @@ pub const READY_WAIT_MS: u64 = 20_000;
 const PROMPT_WAIT_MS: u64 = 5_000;
 const IDLE_POLL: Duration = Duration::from_millis(250);
 const MAX_CONFIRMATION_LINES: usize = 2_000;
+/// How far apart the two reads that call input a person's typing are.
+const TYPING_SETTLE: Duration = Duration::from_millis(300);
 
 /// Result of the paste-confirm-submit safe-input procedure.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -178,7 +180,25 @@ pub fn foreign_input(agent: &AgentInfo, screen: &str) -> Option<String> {
 fn input_text(agent: &AgentInfo, screen: &str) -> Option<Option<String>> {
     let lines = screen.lines().collect::<Vec<_>>();
     let (_, rest) = input_line(&agent.kind, &lines)?;
-    Some((!rest.is_empty() && !is_placeholder(&agent.kind, rest)).then(|| rest.to_owned()))
+    Some(
+        (!rest.is_empty() && !is_placeholder(&agent.kind, rest) && !is_animation(rest))
+            .then(|| rest.to_owned()),
+    )
+}
+
+/// Spinner glyphs an agent animates on an idle input line, besides braille.
+const SPINNERS: &[char] = &[
+    '·', '•', '∙', '●', '○', '◦', '◐', '◓', '◑', '◒', '◴', '◷', '◶', '◵', '✢', '✣', '✤', '✥', '✦',
+    '✧', '✱', '✲', '✳', '✴', '✵', '✶', '✷', '✸', '✹', '✺', '✻', '✼', '✽', '∗', '⋅',
+];
+
+/// Whether the input line holds only an animation: Codex draws its splash in
+/// braille patterns on the input line, which read as typing (seen live
+/// 2026-10-28, `person is typing: ⠈     ⠈ ⠂    ⠁`).
+fn is_animation(rest: &str) -> bool {
+    rest.chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| ('\u{2800}'..='\u{28ff}').contains(&c) || SPINNERS.contains(&c))
 }
 
 /// A paste whose rendering could not be confirmed may not be followed by
@@ -266,118 +286,298 @@ fn prompt_or_paste_waited(
     dispatch: Option<&DispatchId>,
     patience: Patience,
 ) -> Result<(InputOutcome, InjectPath, Option<String>, Option<u64>)> {
-    // A brief typed while the agent is still bringing its TUI up can be
-    // dropped, with herdr still answering `agent_prompted` for the turn the
-    // agent started on its own (seen live 2026-10-21): wait for idle first.
-    let waited = (patience == Patience::Launch).then(|| wait_for_idle(engine, handle));
-    let seen = person_typing(engine.herdr.as_ref(), pane_id);
-    if let Some(dispatch) = dispatch {
-        record_typing(engine, dispatch, seen.as_ref().map(Option::as_deref))?;
-    }
-    if let Some(Some(typed)) = seen {
-        let shown = typed.chars().take(80).collect::<String>();
-        return Ok((
-            InputOutcome::Skipped(format!("person is typing: {shown}")),
-            InjectPath::Prompt,
-            None,
-            waited,
-        ));
-    }
+    let mut launch = (patience == Patience::Launch).then(|| LaunchWait::new(engine));
     let wait_ms = (patience != Patience::Bar).then_some(PROMPT_WAIT_MS);
-    // Right after `agent.start` herdr can still answer "not an active named
-    // agent" for a moment (seen live 2026-10-14 on every fresh Claude
-    // worker): a race at launch, retried within `ready_wait`, not a refusal.
-    let retry_until = (patience == Patience::Launch).then(|| Instant::now() + engine.ready_wait);
-    let prompted = loop {
-        match engine.herdr.agent_prompt(handle, text, wait_ms) {
-            Err(error)
-                if error.message.contains("not an active named agent")
-                    && retry_until.is_some_and(|deadline| Instant::now() < deadline) =>
-            {
-                let left = retry_until
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                std::thread::sleep(Duration::from_millis(500).min(left));
-            }
-            other => break other,
+    loop {
+        // A brief typed while the agent is still bringing its TUI up can be
+        // dropped, with herdr still answering `agent_prompted` for the turn
+        // the agent started on its own (seen live 2026-10-21): wait for idle
+        // first.
+        if let Some(wait) = launch.as_mut()
+            && let Some(detail) = wait.until_idle(engine, handle, pane_id, dispatch)?
+        {
+            return Ok((
+                InputOutcome::Skipped(detail),
+                InjectPath::Prompt,
+                None,
+                Some(wait.waited_ms()),
+            ));
         }
-    };
-    match prompted {
-        Ok(PromptOutcome::Submitted) => {
-            Ok((InputOutcome::Delivered, InjectPath::Prompt, None, waited))
+        let waited = launch.as_ref().map(LaunchWait::waited_ms);
+        let seen = person_typing(engine.herdr.as_ref(), pane_id);
+        if let Some(dispatch) = dispatch {
+            record_typing(engine, dispatch, seen.as_ref().map(Option::as_deref))?;
         }
-        Ok(PromptOutcome::Blocked) => Ok((
-            InputOutcome::Skipped("agent is blocked at a prompt (agent_blocked)".into()),
-            InjectPath::Prompt,
-            None,
-            waited,
-        )),
-        // The text and Enter went in; no turn was observed. Never type again.
-        Ok(PromptOutcome::Stalled) => Ok((
-            InputOutcome::RenderedUnconfirmed,
-            InjectPath::Prompt,
-            None,
-            waited,
-        )),
-        Err(error) if error.code == ErrorCode::HerdrUnreachable => Ok((
-            InputOutcome::Failed(error.message),
-            InjectPath::Prompt,
-            None,
-            waited,
-        )),
-        Err(error) => {
-            if patience == Patience::Launch {
-                wait_until_ready(
-                    engine.herdr.as_ref(),
-                    pane_id,
-                    engine.ready_wait,
-                    engine.input_settle,
-                );
-            }
-            Ok((
-                type_and_submit(engine.herdr.as_ref(), pane_id, text)?,
-                InjectPath::Paste,
-                Some(error.message),
+        if let Some(Some(typed)) = seen {
+            let shown = typed.chars().take(80).collect::<String>();
+            return Ok((
+                InputOutcome::Skipped(format!("person is typing: {shown}")),
+                InjectPath::Prompt,
+                None,
                 waited,
-            ))
+            ));
         }
+        // Right after `agent.start` herdr can still answer "not an active
+        // named agent" for a moment (seen live 2026-10-14 on every fresh
+        // Claude worker): a race at launch, retried within `ready_wait`, not
+        // a refusal.
+        let retry_until =
+            (patience == Patience::Launch).then(|| Instant::now() + engine.ready_wait);
+        let prompted = loop {
+            match engine.herdr.agent_prompt(handle, text, wait_ms) {
+                Err(error)
+                    if error.message.contains("not an active named agent")
+                        && retry_until.is_some_and(|deadline| Instant::now() < deadline) =>
+                {
+                    let left = retry_until
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    std::thread::sleep(Duration::from_millis(500).min(left));
+                }
+                other => break other,
+            }
+        };
+        return match prompted {
+            Ok(PromptOutcome::Submitted) => {
+                Ok((InputOutcome::Delivered, InjectPath::Prompt, None, waited))
+            }
+            // herdr refused before sending anything: at launch the prompt is
+            // waited out and the brief offered again.
+            Ok(PromptOutcome::Blocked) => {
+                if let Some(wait) = launch.as_mut() {
+                    wait.prompt_seen(engine, handle, pane_id, dispatch)?;
+                    if !wait.expired() {
+                        std::thread::sleep(IDLE_POLL);
+                        continue;
+                    }
+                }
+                Ok((
+                    InputOutcome::Skipped(BLOCKED_AT_PROMPT.into()),
+                    InjectPath::Prompt,
+                    None,
+                    waited,
+                ))
+            }
+            // The text and Enter went in; no turn was observed. Never type
+            // again.
+            Ok(PromptOutcome::Stalled) => Ok((
+                InputOutcome::RenderedUnconfirmed,
+                InjectPath::Prompt,
+                None,
+                waited,
+            )),
+            Err(error) if error.code == ErrorCode::HerdrUnreachable => Ok((
+                InputOutcome::Failed(error.message),
+                InjectPath::Prompt,
+                None,
+                waited,
+            )),
+            Err(error) => {
+                if patience == Patience::Launch {
+                    wait_until_ready(
+                        engine.herdr.as_ref(),
+                        pane_id,
+                        engine.ready_wait,
+                        engine.input_settle,
+                    );
+                }
+                Ok((
+                    type_and_submit(engine.herdr.as_ref(), pane_id, text)?,
+                    InjectPath::Paste,
+                    Some(error.message),
+                    waited,
+                ))
+            }
+        };
     }
 }
 
-/// Polls the agent until it is `idle` or `done`, for at most `ready_wait`:
-/// `unknown` and `working` keep waiting, `blocked` stops (the blocked
-/// handling of the prompt applies). Returns the milliseconds waited.
-fn wait_for_idle(engine: &Engine, handle: &str) -> u64 {
-    let started = Instant::now();
-    let deadline = started + engine.ready_wait;
-    loop {
-        if let Ok(Some(agent)) = engine.herdr.agent_get(handle)
-            && matches!(
-                agent.status,
-                AgentStatus::Idle | AgentStatus::Done | AgentStatus::Blocked
-            )
-        {
-            break;
+/// How a skipped brief says the agent never got past a launch prompt.
+pub(crate) const BLOCKED_AT_PROMPT: &str = "agent is blocked at a prompt (agent_blocked)";
+
+/// A launching agent's way to its input box. `unknown` and `working` are
+/// waited out for `ready_wait`, after which the brief is offered anyway
+/// (herdr queues it behind a running turn). A prompt (`blocked`) is a
+/// person's to answer: pod reports it and waits up to
+/// `launch_prompt_wait_ms` from the first time it saw one.
+struct LaunchWait {
+    started: Instant,
+    deadline: Instant,
+    /// The agent has stopped at a prompt at least once.
+    prompted: bool,
+    /// The latest look found it still at one.
+    blocked: bool,
+    /// A prompt was seen and the input box has not been checked since.
+    unsettled: bool,
+}
+
+impl LaunchWait {
+    fn new(engine: &Engine) -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            deadline: started + engine.ready_wait,
+            prompted: false,
+            blocked: false,
+            unsettled: false,
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        std::thread::sleep(IDLE_POLL.min(left));
     }
-    started.elapsed().as_millis() as u64
+
+    fn waited_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Reports the first prompt: the escalation with its screen, and a
+    /// notification, since the coordinator is still inside `worker-start`.
+    fn prompt_seen(
+        &mut self,
+        engine: &Engine,
+        handle: &str,
+        pane_id: &str,
+        dispatch: Option<&DispatchId>,
+    ) -> Result<()> {
+        self.unsettled = true;
+        if self.prompted {
+            return Ok(());
+        }
+        self.prompted = true;
+        let wait = Duration::from_millis(engine.config.defaults.launch_prompt_wait_ms);
+        self.deadline = Instant::now() + wait;
+        if let Some(dispatch) = dispatch {
+            record_status(engine, dispatch, pane_id, AgentStatus::Blocked)?;
+        }
+        engine.notify(
+            &format!("pod: {handle} is waiting at a prompt"),
+            &format!(
+                "Answer it in pane {pane_id}. pod types the brief afterwards; it waits {} s.",
+                wait.as_secs()
+            ),
+        );
+        Ok(())
+    }
+
+    /// Waits until the brief may be offered (`None`), or returns why it must
+    /// not be typed.
+    fn until_idle(
+        &mut self,
+        engine: &Engine,
+        handle: &str,
+        pane_id: &str,
+        dispatch: Option<&DispatchId>,
+    ) -> Result<Option<String>> {
+        loop {
+            // A Dispatch the coordinator ended while pod waited gets nothing.
+            if let Some(dispatch) = dispatch
+                && engine
+                    .store
+                    .read(|tx| dispatches::get(tx, dispatch))?
+                    .is_some_and(|row| !matches!(row.status.as_str(), "pending" | "dispatched"))
+            {
+                return Ok(Some(
+                    "the Dispatch ended while pod waited to type the brief".into(),
+                ));
+            }
+            match engine.herdr.agent_get(handle) {
+                Ok(Some(agent)) if matches!(agent.status, AgentStatus::Blocked) => {
+                    self.blocked = true;
+                    self.prompt_seen(engine, handle, pane_id, dispatch)?;
+                }
+                Ok(Some(agent)) => {
+                    // Answered: give the agent time to draw its input box.
+                    if self.blocked {
+                        self.blocked = false;
+                        self.deadline = self.deadline.max(Instant::now() + engine.ready_wait);
+                    }
+                    if matches!(agent.status, AgentStatus::Idle | AgentStatus::Done) {
+                        break;
+                    }
+                }
+                _ if self.prompted && matches!(engine.herdr.pane_get(pane_id), Ok(None)) => {
+                    return Ok(Some(
+                        "the worker pane closed while pod waited at a prompt".into(),
+                    ));
+                }
+                _ => {}
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if self.blocked {
+                    return Ok(Some(format!(
+                        "{BLOCKED_AT_PROMPT}; nobody answered it within {} ms",
+                        engine.config.defaults.launch_prompt_wait_ms
+                    )));
+                }
+                break;
+            }
+            std::thread::sleep(IDLE_POLL.min(left));
+        }
+        // Just past a prompt, an idle report can run ahead of the input box.
+        if std::mem::take(&mut self.unsettled) {
+            wait_until_ready(
+                engine.herdr.as_ref(),
+                pane_id,
+                engine.ready_wait,
+                engine.input_settle,
+            );
+            if let Some(dispatch) = dispatch {
+                record_status(engine, dispatch, pane_id, AgentStatus::Idle)?;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Records what the launch wait saw, which stores the prompt escalation on
+/// the first `blocked` of an episode.
+fn record_status(
+    engine: &Engine,
+    dispatch: &DispatchId,
+    pane_id: &str,
+    status: AgentStatus,
+) -> Result<()> {
+    let screen = reconcile::blocked_screen(engine, pane_id, &status);
+    let escalation = engine.store.tx(|tx| {
+        observe::record_herdr_state(
+            tx,
+            engine.clock.now(),
+            dispatch,
+            status,
+            &[],
+            Some("present"),
+            screen.as_deref(),
+        )
+    })?;
+    reconcile::announce(engine, escalation)
 }
 
 /// What the pane's agent input holds, when it can be read: `Some(Some)` is
 /// text a person typed, `Some(None)` a bare input. A pane or agent that
-/// cannot be read, or a screen without an input line, proves nothing.
+/// cannot be read, or a screen without an input line, proves nothing. Text
+/// is typing only when a second read [`TYPING_SETTLE`] later shows the same
+/// draft, or that draft grown or cut back by the person; anything else was
+/// the agent redrawing.
 fn person_typing(herdr: &dyn Herdr, pane_id: &str) -> Option<Option<String>> {
     let agent = herdr
         .agent_list()
         .ok()?
         .into_iter()
         .find(|agent| agent.pane_id == pane_id)?;
-    input_text(&agent, &screen(herdr, pane_id, 20).ok()?)
+    let read = || input_text(&agent, &screen(herdr, pane_id, 20).ok()?);
+    let Some(first) = read()? else {
+        return Some(None);
+    };
+    std::thread::sleep(TYPING_SETTLE);
+    match read()? {
+        Some(second) if second.starts_with(&first) || first.starts_with(&second) => {
+            Some(Some(second))
+        }
+        Some(_) => None,
+        None => Some(None),
+    }
 }
 
 /// Stores what the pre-prompt read saw. A clear is written only after a bare
@@ -738,7 +938,7 @@ pub fn inject_preamble_proved(
     {
         let kind = engine
             .store
-            .read(|tx| crate::store::rows::dispatches::get(tx, dispatch))?
+            .read(|tx| dispatches::get(tx, dispatch))?
             .and_then(|row| row.agent_kind);
         match transcripts::wait_for_user_text(
             engine,

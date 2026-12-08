@@ -67,6 +67,7 @@ fn start(env: &TestEnv, run: RunId, task: TaskId, agent: &str) -> StartReceipt {
             timeout_ms: Some(100),
             run: Some(run),
             handle: None,
+            allow_shared_worktree: false,
         },
     )
     .unwrap()
@@ -123,7 +124,10 @@ fn herdr_gets_the_arguments_without_the_command_name() {
     };
     start(&env, run, second, "codex");
     let argv = env.herdr.agent_start_argv().pop().unwrap();
-    assert_eq!(argv, ["--no-daemon"]);
+    assert_eq!(
+        argv,
+        ["--no-daemon", "-c", "check_for_update_on_startup=false"]
+    );
 }
 
 /// The brief waits for the agent to leave `working`.

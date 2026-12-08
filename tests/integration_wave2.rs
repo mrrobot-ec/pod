@@ -40,6 +40,7 @@ fn start(task: &TaskId, run: &RunId) -> StartInput {
         timeout_ms: Some(100),
         run: Some(run.clone()),
         handle: None,
+        allow_shared_worktree: false,
     }
 }
 

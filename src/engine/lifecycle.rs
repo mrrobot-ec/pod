@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use crate::config::{Launch, launch_argv};
 use crate::engine::{Engine, questions, tasks};
 use crate::error::{ErrorCode, PodError, Result};
-use crate::herdr::AgentInfo;
+use crate::herdr::{AgentInfo, AgentStatus, PaneInfo};
+use crate::ids::MessageId;
 use crate::ids::{DispatchId, RunId, TaskId};
+use crate::store::rows::messages;
 use crate::store::rows::{
     dispatches, events, gates, observations, runs, tasks as task_rows, wake_attempts,
     worker_archives, workers,
@@ -22,11 +24,11 @@ use crate::store::rows::{
 
 use super::observe;
 pub use super::observe::Projection;
-use super::placement::{CreationOptions, Placement};
+use super::placement::{CreationOptions, Placement, SHELL_ENV};
 pub use super::placement::{Setup, Worktree};
 use super::preamble::{Decision, PreambleContext, Specialist, render_preamble};
 pub use super::safe_input::InputOutcome;
-use super::safe_input::READY_WAIT_MS;
+use super::safe_input::{BLOCKED_AT_PROMPT, READY_WAIT_MS};
 use crate::paths::Paths;
 use crate::usage::UsageStore;
 
@@ -36,6 +38,10 @@ const DEFAULT_START_TIMEOUT_MS: u64 = 30_000;
 const SHELL_READY_MS: u64 = 10_000;
 const SHELL_POLL: Duration = Duration::from_millis(50);
 const SHELL_RETRY: Duration = Duration::from_millis(250);
+/// How long a new shell's screen must stay the same to be a quiet prompt.
+const SHELL_QUIET: Duration = Duration::from_millis(200);
+/// What a shell prints when the launch command did not run.
+const SHELL_REFUSALS: &[&str] = &["command not found", "no such file or directory"];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StartInput {
@@ -65,6 +71,9 @@ pub struct StartInput {
     /// An explicit worker handle; a live collision is a usage error.
     #[serde(default)]
     pub handle: Option<String>,
+    /// Start although another active worker holds the target worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_shared_worktree: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -273,6 +282,16 @@ pub struct WorkerList {
 }
 
 pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> {
+    start(engine, input, None)
+}
+
+/// `worker_start`; `restart_of` is the Dispatch a `worker-restart` replaces,
+/// recorded as the new one's `retry_of_dispatch_id`.
+fn start(
+    engine: &Engine,
+    input: StartInput,
+    restart_of: Option<&DispatchId>,
+) -> Result<StartReceipt> {
     let caller = require_caller(engine)?;
     if input.task.is_none() == input.spec.is_none() {
         return Err(PodError::usage("exactly one of task or spec is required"));
@@ -306,6 +325,9 @@ pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> 
         setup_was_explicit: !matches!(input.setup, Setup::Run),
     };
     super::placement::validate_creation_flags(&input.worktree, &creation)?;
+    if let Worktree::Path(path) = &input.worktree {
+        super::placement::check_path(path)?;
+    }
     let run = selected_run(engine, input.run.as_ref())?;
     let depth = caller_depth(engine, &caller.terminal_id, &run)? + 1;
     if depth > engine.config.defaults.nested_depth_max {
@@ -325,6 +347,14 @@ pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> 
             )
         })
         .transpose()?;
+    // The worktree the caller names, which one active worker may hold. The
+    // coordinator's own folder (`current`) is shared by design.
+    let claim = named_worktree(engine, &input.worktree, Path::new(&run.home_cwd));
+    if let Some(path) = claim.as_deref().filter(|_| !input.allow_shared_worktree) {
+        engine
+            .store
+            .read(|tx| refuse_busy_worktree(tx, engine.clock.now(), path))?;
+    }
     let mut budget_warning = None;
     if let Some(launch) = &launch {
         super::limits::check(engine, &launch.kind, &run.id)?;
@@ -389,6 +419,7 @@ pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> 
             inherited_count,
             requested,
             timeout_ms,
+            input.allow_shared_worktree,
         );
     }
 
@@ -438,7 +469,7 @@ pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> 
         &run.id,
         &task.id,
         &dispatch_id,
-        input.retry_of.as_ref(),
+        input.retry_of.as_ref().or(restart_of),
         depth,
         &handle,
         Some(launch.kind.as_str()),
@@ -446,6 +477,10 @@ pub fn worker_start(engine: &Engine, input: StartInput) -> Result<StartReceipt> 
         Some(&launch),
         inherited_count,
         engine.clock.now(),
+        Claim {
+            path: claim.as_deref(),
+            shared: input.allow_shared_worktree,
+        },
     )?;
     let setup = std::cell::RefCell::new(SetupReport::new(&input.worktree, &input.setup));
     let started = start_stages(
@@ -586,7 +621,13 @@ fn start_stages(
         None => {
             let tab = engine
                 .herdr
-                .tab_create(&placement.workspace_id, &label, &placement.path, false, &[])
+                .tab_create(
+                    &placement.workspace_id,
+                    &label,
+                    &placement.path,
+                    false,
+                    SHELL_ENV,
+                )
                 .at("pane", false)?;
             effects.push("tab_created".into());
             tab
@@ -674,6 +715,18 @@ fn start_stages(
         &argv,
         timeout_ms,
     )
+    .or_else(|error| {
+        // herdr answers `agent_not_ready` for an agent that comes up at a
+        // prompt, and keeps its name: the inject stage waits that out.
+        match engine.herdr.agent_get(ctx.handle) {
+            Ok(Some(agent))
+                if agent.pane_id == tab.pane_id && agent.status == AgentStatus::Blocked =>
+            {
+                Ok(agent)
+            }
+            _ => Err(shell_refusal(engine, &tab.pane_id, error)),
+        }
+    })
     .at("agent", true)?;
     record_agent(
         engine,
@@ -892,6 +945,96 @@ fn started_receipt(
     Ok(receipt)
 }
 
+/// The worktree a start takes, recorded with the new Dispatch.
+#[derive(Clone, Copy, Default)]
+struct Claim<'a> {
+    path: Option<&'a Path>,
+    shared: bool,
+}
+
+/// The folder a `path:` or `branch:` placement names. A branch herdr cannot
+/// resolve is left for placement to report.
+fn named_worktree(engine: &Engine, worktree: &Worktree, home: &Path) -> Option<PathBuf> {
+    match worktree {
+        Worktree::Path(path) => Some(path.clone()),
+        Worktree::Branch(branch) => {
+            let qualified = format!("refs/heads/{branch}");
+            engine
+                .herdr
+                .worktree_list(Some(home))
+                .ok()?
+                .worktrees
+                .into_iter()
+                .find(|known| known.branch == *branch || known.branch == qualified)
+                .map(|known| known.path)
+        }
+        Worktree::Current | Worktree::NewChild | Worktree::NewTopLevel => None,
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// `worktree_busy` when an active Dispatch of any Run already works in
+/// `path` (two workers editing one worktree, seen live 2026-11-11).
+fn refuse_busy_worktree(tx: &crate::store::Tx<'_>, now: DateTime<Utc>, path: &Path) -> Result<()> {
+    let wanted = canonical(path);
+    let mut statement = tx.0.prepare(
+        "SELECT dispatches.id, workers.worktree_path FROM dispatches
+         JOIN workers ON workers.dispatch_id = dispatches.id
+         WHERE dispatches.status IN ('pending', 'dispatched')
+           AND workers.worktree_path IS NOT NULL",
+    )?;
+    let active = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, held) in active {
+        if canonical(Path::new(&held)) != wanted {
+            continue;
+        }
+        let id: DispatchId = id.parse()?;
+        let Some(row) = dispatches::get(tx, &id)? else {
+            continue;
+        };
+        return Err(PodError::new(
+            ErrorCode::WorktreeBusy,
+            format!(
+                "worktree {} already has an active worker: {}",
+                path.display(),
+                describe(&row, now)
+            ),
+            &[
+                &format!("Stop it first: pod worker-stop --dispatch {id}"),
+                "Or, if both may edit this worktree, add --allow-shared-worktree to the pod worker-start command.",
+            ],
+        )
+        .with_data("dispatchId", id.to_string()));
+    }
+    Ok(())
+}
+
+/// A Dispatch as an error names it: id, handle, status, and age.
+fn describe(row: &dispatches::DispatchRow, now: DateTime<Utc>) -> String {
+    let seconds = now
+        .signed_duration_since(row.created_at)
+        .num_seconds()
+        .max(0);
+    let age = match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+    };
+    format!(
+        "Dispatch {} ({}, {}, started {age} ago)",
+        row.id,
+        row.assignee_handle.as_deref().unwrap_or("no handle"),
+        row.status
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_starting(
     engine: &Engine,
@@ -906,8 +1049,14 @@ fn insert_starting(
     effective: Option<&Launch>,
     failure_count: u32,
     now: DateTime<Utc>,
+    claim: Claim<'_>,
 ) -> Result<()> {
     engine.store.tx(|tx| {
+        // Checked again in the writing transaction, so two starts at once
+        // cannot both take the worktree.
+        if let Some(path) = claim.path.filter(|_| !claim.shared) {
+            refuse_busy_worktree(tx, now, path)?;
+        }
         dispatches::insert(
             tx,
             &dispatches::DispatchRow {
@@ -941,7 +1090,7 @@ fn insert_starting(
                 state: "starting".into(),
                 stage: Some("placement".into()),
                 placement: None,
-                worktree_path: None,
+                worktree_path: claim.path.map(|path| path.display().to_string()),
                 workspace_id: None,
                 tab_id: None,
                 pane_id: None,
@@ -1073,26 +1222,51 @@ fn carry_session(
     workers::update_transcript_proof(tx, dispatch, proof.as_deref())
 }
 
-/// Records the agent's process and its session proof (spec 11, in order):
-/// herdr's report of the pane's session, else the ID pod assigned at launch.
 /// herdr starts an agent only in a pane whose shell sits at its prompt with
-/// nothing else in the foreground, and a just-created tab can be a moment
-/// short of that. Waits for it, bounded by the start timeout; a shell that
-/// never gets there fails the start at stage `pane`.
+/// nothing else in the foreground, and types the launch command into it. A
+/// just-created tab can be a moment short of that, with its startup files
+/// still printing, so this waits for the shell in the foreground and a screen
+/// that is the same on two reads [`SHELL_QUIET`] apart, bounded by the start
+/// timeout. A shell whose screen never settles is used as it is; one that
+/// never reaches the foreground fails the start at stage `pane`. oh-my-zsh's
+/// update question, which a shell herdr opened itself can still ask, is
+/// declined once; pod answers no other question.
 pub(crate) fn wait_for_shell(engine: &Engine, pane: &str, timeout_ms: u64) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.min(SHELL_READY_MS));
+    let mut seen: Option<(Instant, String)> = None;
+    let mut declined = false;
     loop {
+        let screen = engine.herdr.pane_read(pane, 200);
+        let asking = screen.as_deref().is_ok_and(asks_to_update);
+        if asking && !declined {
+            declined = true;
+            decline_update(engine, pane);
+        }
         let last = match engine.herdr.pane_process_info(pane) {
             Ok(info) if info.shell_pid != 0 && info.foreground_pid == info.shell_pid => {
-                return Ok(());
+                match screen {
+                    Ok(screen) if !asking && !screen.trim().is_empty() => match &seen {
+                        Some((since, previous)) if *previous == screen => {
+                            if since.elapsed() >= SHELL_QUIET {
+                                return Ok(());
+                            }
+                        }
+                        _ => seen = Some((Instant::now(), screen)),
+                    },
+                    _ => seen = None,
+                }
+                None
             }
-            Ok(info) => format!(
+            Ok(info) => Some(format!(
                 "process {} is in the foreground, not the shell {}",
                 info.foreground_pid, info.shell_pid
-            ),
-            Err(error) => error.message,
+            )),
+            Err(error) => Some(error.message),
         };
         if Instant::now() >= deadline {
+            let Some(last) = last else {
+                return Ok(());
+            };
             return Err(PodError::new(
                 ErrorCode::HerdrError,
                 format!("the new pane's shell did not reach its prompt in time: {last}"),
@@ -1103,6 +1277,66 @@ pub(crate) fn wait_for_shell(engine: &Engine, pane: &str, timeout_ms: u64) -> Re
             ));
         }
         thread::sleep(SHELL_POLL);
+    }
+}
+
+/// Whether the shell is waiting on oh-my-zsh's update question: the last line
+/// with text names oh-my-zsh, asks to update, and ends at the `[Y/n]` that
+/// has no answer yet.
+fn asks_to_update(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| {
+            let line = line.to_ascii_lowercase();
+            (line.contains("[oh-my-zsh]") || line.contains("[oh my zsh]"))
+                && line.contains("would you like to update?")
+                && (line.ends_with("[y/n]") || line.ends_with("[y/n]:"))
+        })
+}
+
+/// Declines the update, which changes nothing on the machine. A key that
+/// cannot be sent is left to the failed start to report.
+fn decline_update(engine: &Engine, pane: &str) {
+    let sent = engine
+        .herdr
+        .pane_send_text(pane, "n")
+        .and_then(|()| engine.herdr.pane_send_keys(pane, &["Enter"]));
+    match sent {
+        Ok(()) => engine.warn(format!(
+            "declined oh-my-zsh's update question in pane {pane}"
+        )),
+        Err(error) => engine.warn(format!(
+            "oh-my-zsh's update question in pane {pane} was not answered: {}",
+            error.message
+        )),
+    }
+}
+
+/// A failed start whose pane shows the shell refusing the command says so,
+/// with the shell's own line.
+fn shell_refusal(engine: &Engine, pane: &str, error: PodError) -> PodError {
+    let refused = engine.herdr.pane_read(pane, 200).ok().and_then(|screen| {
+        screen
+            .lines()
+            .rev()
+            .find(|line| {
+                let line = line.to_ascii_lowercase();
+                SHELL_REFUSALS.iter().any(|text| line.contains(text))
+            })
+            .map(|line| line.trim().to_owned())
+    });
+    match refused {
+        Some(line) => PodError::new(
+            ErrorCode::HerdrError,
+            format!("agent command not found: {line}"),
+            &[
+                "Check the agent is on the new shell's PATH, then run pod worker-restart --dispatch <id>.",
+            ],
+        ),
+        None => error,
     }
 }
 
@@ -1192,6 +1426,10 @@ fn record_dispatched(
 ) -> Result<()> {
     let now = engine.clock.now();
     engine.store.tx(|tx| {
+        // The coordinator may have stopped it while the start ran.
+        if dispatches::get(tx, dispatch)?.is_none_or(|row| row.status != "pending") {
+            return Ok(());
+        }
         dispatches::update_status(tx, dispatch, "dispatched")?;
         dispatches::update_dispatched_at(tx, dispatch, Some(now))?;
         task_rows::update_status(tx, task, "dispatched")?;
@@ -1226,23 +1464,45 @@ fn failed_start(
     } = failure;
     let (run, task, dispatch, handle) = (frame.run, frame.task, frame.dispatch, frame.handle);
     let now = engine.clock.now();
+    // Every failed start has a reason, whatever herdr said.
+    let reason = if error.message.trim().is_empty() {
+        format!("start failed at stage {stage} and herdr gave no detail")
+    } else {
+        error.message
+    };
+    let worker = engine
+        .store
+        .read(|tx| workers::get(tx, dispatch))?
+        .expect("worker exists");
+    let pane = worker.pane_id.clone().filter(|_| pane_created);
+    let screen = pane
+        .as_deref()
+        .and_then(|pane| engine.herdr.pane_read(pane, 200).ok())
+        .map(|screen| observe::screen_tail(&screen))
+        .filter(|screen| !screen.is_empty());
+    let restartable = worker.worktree_path.is_some();
     // A failure before any pane exists (`preflight`, `placement`) is pod's
     // or herdr's, not the worker's: nothing ran. It does not count toward the
     // breaker (spec 7.5); the Task returns to `ready` with its count kept.
     let counted = !matches!(stage, "preflight" | "placement");
-    engine.store.tx(|tx| {
+    let reported = engine.store.tx(|tx| {
+        // A Dispatch the coordinator ended while the start ran keeps that
+        // ending: it is not counted or reported a second time.
+        if dispatches::get(tx, dispatch)?.is_none_or(|row| row.status != "pending") {
+            return Ok(false);
+        }
         let current = dispatches::max_failure_count_for_task(tx, task)?;
         let next = if counted { current + 1 } else { current };
         let broken = counted && next >= 3;
         let status = if broken { "circuit_broken" } else { "failed" };
         dispatches::update_status(tx, dispatch, status)?;
         dispatches::update_failure_count(tx, dispatch, next)?;
-        dispatches::update_last_failure(tx, dispatch, Some(&error.message))?;
+        dispatches::update_last_failure(tx, dispatch, Some(&reason))?;
         dispatches::update_completed_at(tx, dispatch, Some(now))?;
         task_rows::update_status(tx, task, if broken { "failed" } else { "ready" })?;
         workers::update_state(tx, dispatch, "failed")?;
         workers::update_stage(tx, dispatch, Some(stage))?;
-        workers::update_last_error(tx, dispatch, Some(&error.message))?;
+        workers::update_last_error(tx, dispatch, Some(&reason))?;
         // R3: a pane left behind needs accounting. Without one there is
         // nothing to reclaim, and an `active` row would read as a live worker.
         workers::update_terminal_state(
@@ -1265,15 +1525,33 @@ fn failed_start(
                 task_id: Some(task.clone()),
                 dispatch_id: Some(dispatch.clone()),
                 actor: handle.into(),
-                detail: Some(json!({"stage": stage, "failure_count": next, "counted": counted, "dispatch_status": status, "error": error.message})),
+                detail: Some(json!({"stage": stage, "failure_count": next, "counted": counted, "dispatch_status": status, "error": reason})),
             },
-        )
+        )?;
+        report_failed_launch(
+            tx,
+            now,
+            &FailedLaunch {
+                run,
+                task,
+                dispatch,
+                handle,
+                stage,
+                reason: &reason,
+                pane: pane.as_deref(),
+                screen: screen.as_deref(),
+                restartable: restartable && !broken,
+            },
+        )?;
+        Ok(true)
     })?;
-    engine.after_commit(run, &[])?;
+    let mailboxes = reported.then(|| format!("run:{run}"));
+    engine.after_commit(run, mailboxes.as_slice())?;
     let (mut receipt, worker) = frame.receipt(engine)?;
     receipt.state = "failed".into();
     receipt.stage = stage.into();
     receipt.failed_stage = Some(stage.into());
+    receipt.last_error.get_or_insert(reason);
     receipt.residual_resources = residual_resources(&worker, pane_created);
     if pane_created {
         receipt.next_commands = vec![
@@ -1281,10 +1559,98 @@ fn failed_start(
             pod_command("worker-show", dispatch),
         ];
     }
+    if reported && restartable {
+        receipt
+            .next_commands
+            .push(pod_command("worker-restart", dispatch));
+    }
     engine.store.tx(|tx| {
         workers::update_residual_resources(tx, dispatch, Some(&json!(receipt.residual_resources)))
     })?;
     Ok(receipt)
+}
+
+struct FailedLaunch<'a> {
+    run: &'a RunId,
+    task: &'a TaskId,
+    dispatch: &'a DispatchId,
+    handle: &'a str,
+    stage: &'a str,
+    reason: &'a str,
+    pane: Option<&'a str>,
+    screen: Option<&'a str>,
+    restartable: bool,
+}
+
+/// The `escalation` from pod that every failed start puts in the Run mailbox,
+/// so a coordinator that missed the receipt still hears of it.
+fn report_failed_launch(
+    tx: &crate::store::Tx<'_>,
+    now: DateTime<Utc>,
+    failed: &FailedLaunch<'_>,
+) -> Result<()> {
+    let FailedLaunch {
+        run,
+        task,
+        dispatch,
+        handle,
+        stage,
+        reason,
+        ..
+    } = failed;
+    let blocked = reason.contains(BLOCKED_AT_PROMPT);
+    let what = if blocked {
+        "blocked on a prompt".to_owned()
+    } else {
+        format!("({stage})")
+    };
+    let mut body = format!(
+        "Dispatch {dispatch} of Task {task} failed at stage {stage}: {reason}\nThe Dispatch has ended. Answering a prompt or typing the brief by hand does not revive it."
+    );
+    if let Some(screen) = failed.screen {
+        body.push_str("\nLast screen lines:\n");
+        body.push_str(screen);
+    }
+    let recommendation = if failed.restartable {
+        format!("Fix the cause, then run pod worker-restart --dispatch {dispatch}")
+    } else {
+        format!(
+            "Run pod dispatch-show --task {task}, fix the cause, then start the Task again with pod worker-start --task {task} --agent <agent>"
+        )
+    };
+    messages::insert(
+        tx,
+        &messages::MessageRow {
+            sequence: None,
+            id: MessageId::new(),
+            run_id: (*run).clone(),
+            mailbox: format!("run:{run}"),
+            from_handle: "pod".into(),
+            subject: format!("Launch failed: {handle} {what}"),
+            body: Some(body),
+            r#type: "escalation".into(),
+            priority: "high".into(),
+            thread_id: None,
+            payload: Some(json!({
+                "dispatch_id": dispatch,
+                "task_id": task,
+                "reason": "launch_failed",
+                "stage": stage,
+                "source": "pod",
+            })),
+            read: false,
+            created_at: now,
+            delivered_at: None,
+            sender_terminal_id: None,
+            rejected_reason: None,
+            evidence: Some(match failed.pane {
+                Some(pane) => format!("pane:{pane}"),
+                None => format!("dispatch:{dispatch}"),
+            }),
+            recommendation: Some(recommendation),
+        },
+    )?;
+    Ok(())
 }
 
 /// What a failed start leaves behind: a worktree pod created (never removed,
@@ -1326,34 +1692,22 @@ fn reuse_start(
     run: &RunId,
     task: &tasks::TaskRow,
     dispatch: &DispatchId,
-    handle: &str,
+    target: &str,
     retry_of: Option<&DispatchId>,
     depth: u32,
     failure_count: u32,
     requested: LaunchRequest,
     timeout_ms: u64,
+    allow_shared_worktree: bool,
 ) -> Result<StartReceipt> {
-    let agent = engine.herdr.agent_get(handle)?.ok_or_else(|| {
-        PodError::new(
-            ErrorCode::UnknownAgent,
-            format!("worker handle {handle} was not found"),
-            &["Use worker-list or herdr agent list and retry with a live handle."],
-        )
-    })?;
-    let pane = engine.herdr.pane_get(&agent.pane_id)?.ok_or_else(|| {
-        PodError::new(
-            ErrorCode::HerdrError,
-            format!("pane {} for {handle} was not found", agent.pane_id),
-            &["Inspect the agent with herdr and retry."],
-        )
-    })?;
-    if engine
-        .store
-        .read(|tx| dispatches::active_for_terminal(tx, &pane.terminal_id))?
-        .is_some()
-    {
-        return Err(terminal_busy(&pane.terminal_id));
-    }
+    let Target {
+        agent,
+        pane,
+        handle,
+        prompt,
+    } = resolve_target(engine, target)?;
+    let handle = handle.as_str();
+    refuse_busy_terminal(engine, &pane.terminal_id)?;
     let previous = engine
         .store
         .read(|tx| dispatches::latest_for_terminal(tx, &pane.terminal_id))?;
@@ -1362,6 +1716,16 @@ fn reuse_start(
         .map(|row| engine.store.read(|tx| workers::get(tx, &row.id)))
         .transpose()?
         .flatten();
+    // The reused pane keeps its folder; the coordinator's own is shared.
+    let home = engine
+        .store
+        .read(|tx| runs::get(tx, run))?
+        .map(|row| canonical(Path::new(&row.home_cwd)));
+    let claim = previous_worker
+        .as_ref()
+        .and_then(|worker| worker.worktree_path.as_deref())
+        .map(PathBuf::from)
+        .filter(|path| Some(canonical(path)) != home);
     let effective = Launch {
         kind: agent.kind.clone(),
         command: agent.kind.clone(),
@@ -1385,6 +1749,10 @@ fn reuse_start(
         Some(&effective),
         failure_count,
         engine.clock.now(),
+        Claim {
+            path: claim.as_deref(),
+            shared: allow_shared_worktree,
+        },
     )?;
     let reused = (|| {
         engine
@@ -1416,7 +1784,7 @@ fn reuse_start(
         }
         workers_stage(engine, dispatch, "inject").at("inject", true)?;
         let preamble = preamble_for(engine, run, task, dispatch, handle).at("inject", true)?;
-        let outcome = inject(engine, run, dispatch, handle, &preamble).at("inject", true)?;
+        let outcome = inject(engine, run, dispatch, &prompt, &preamble).at("inject", true)?;
         if let InputOutcome::Failed(detail) | InputOutcome::Skipped(detail) = &outcome {
             return Err(inject_failure(detail, true));
         }
@@ -1684,27 +2052,14 @@ pub fn dispatch(
     if depth > engine.config.defaults.nested_depth_max {
         return Err(depth_exceeded());
     }
-    let agent = engine.herdr.agent_get(to)?.ok_or_else(|| {
-        PodError::new(
-            ErrorCode::UnknownAgent,
-            format!("worker handle {to} was not found"),
-            &["Use a live herdr agent handle."],
-        )
-    })?;
-    let pane = engine.herdr.pane_get(&agent.pane_id)?.ok_or_else(|| {
-        PodError::new(
-            ErrorCode::HerdrError,
-            "target pane was not found",
-            &["Inspect herdr and retry."],
-        )
-    })?;
-    if engine
-        .store
-        .read(|tx| dispatches::active_for_terminal(tx, &pane.terminal_id))?
-        .is_some()
-    {
-        return Err(terminal_busy(&pane.terminal_id));
-    }
+    let Target {
+        agent,
+        pane,
+        handle,
+        prompt,
+    } = resolve_target(engine, to)?;
+    let to = handle.as_str();
+    refuse_busy_terminal(engine, &pane.terminal_id)?;
     let id = DispatchId::new();
     let preamble = preamble_for(engine, &task.run_id, &task, &id, to)?;
     if dry_run {
@@ -1752,6 +2107,7 @@ pub fn dispatch(
         Some(&effective),
         count,
         engine.clock.now(),
+        Claim::default(),
     )?;
     let previous = engine.store.read(|tx| {
         let Some(row) = dispatches::latest_for_terminal(tx, &pane.terminal_id)? else {
@@ -1787,7 +2143,7 @@ pub fn dispatch(
         let outcome = if inject_preamble {
             workers_stage(engine, &id, "inject").at("inject", false)?;
             let outcome =
-                inject(engine, &task.run_id, &id, &agent.name, &preamble).at("inject", false)?;
+                inject(engine, &task.run_id, &id, &prompt, &preamble).at("inject", false)?;
             if let InputOutcome::Failed(detail) | InputOutcome::Skipped(detail) = &outcome {
                 return Err(inject_failure(detail, false));
             }
@@ -1845,6 +2201,268 @@ pub fn stop(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> {
 
 pub fn abandon(engine: &Engine, dispatch: &DispatchId) -> Result<WorkerReceipt> {
     finish_by_coordinator(engine, dispatch, false)
+}
+
+/// `worker-restart`: stops the Dispatch exactly as `worker-stop` does, then
+/// starts a new worker for the same Task with the same launch options in the
+/// same folder, in a new pane. Everything that can refuse is checked before
+/// the stop, so a refusal leaves the old worker running.
+pub fn restart(
+    engine: &Engine,
+    dispatch: &DispatchId,
+    handle: Option<&str>,
+) -> Result<StartReceipt> {
+    let caller = require_caller(engine)?;
+    let (attempt, worker) = require_worker(engine, dispatch)?;
+    let run = selected_run(engine, Some(&attempt.run_id))?;
+    if caller_depth(engine, &caller.terminal_id, &run)? + 1
+        > engine.config.defaults.nested_depth_max
+    {
+        return Err(depth_exceeded());
+    }
+    let task_id = attempt.task_id.clone();
+    let show = format!("Inspect the Task: pod dispatch-show --task {task_id}");
+    let by_hand = format!(
+        "Start it yourself: pod worker-start --task {task_id} --retry-of {dispatch} --agent <agent>"
+    );
+    let refuse = |message: String, step: &str| {
+        Err(PodError::new(
+            ErrorCode::TaskNotStartable,
+            message,
+            &[step, &show],
+        ))
+    };
+    if attempt.status == "completed" {
+        return refuse(
+            format!("Dispatch {dispatch} already completed; there is nothing to restart"),
+            "Give follow-up work a new Task: pod worker-start --spec \"<work>\" --agent <agent>",
+        );
+    }
+    let (task, active, failures) = engine.store.read(|tx| {
+        Ok((
+            tasks::get(tx, &task_id)?.ok_or_else(|| task_not_found(&task_id))?,
+            dispatches::active_for_task(tx, &task_id)?,
+            dispatches::max_failure_count_for_task(tx, &task_id)?,
+        ))
+    })?;
+    let was_active = matches!(attempt.status.as_str(), "pending" | "dispatched");
+    if let Some(other) = active.filter(|row| row.id != *dispatch) {
+        return refuse(
+            format!(
+                "Task {task_id} already has another active attempt: {}",
+                describe(&other, engine.clock.now())
+            ),
+            &format!(
+                "Restart that one: pod worker-restart --dispatch {}",
+                other.id
+            ),
+        );
+    }
+    if attempt.status == "circuit_broken" || (was_active && failures + 1 >= 3) {
+        return refuse(
+            format!(
+                "Task {task_id} has {failures} failed attempts; a restart would pass the circuit breaker"
+            ),
+            &by_hand,
+        );
+    }
+    if !(was_active || task.status == "ready") {
+        return refuse(
+            format!("Task {task_id} is {}, not ready", task.status),
+            &by_hand,
+        );
+    }
+
+    // The launch that filled the pane: a reused or dispatched-to pane
+    // recorded only the terminal it was given.
+    let launched = |row: &workers::WorkerRow| {
+        !matches!(
+            row.placement.as_ref().and_then(Value::as_str),
+            Some("reused" | "existing")
+        )
+    };
+    let source = if launched(&worker) {
+        Some((attempt.clone(), worker.clone()))
+    } else {
+        engine.store.read(|tx| {
+            let mut earlier = dispatches::list_by_run(tx, &attempt.run_id)?;
+            earlier.sort_by_key(|row| std::cmp::Reverse(row.created_at));
+            for row in earlier {
+                if row.assignee_terminal_id != attempt.assignee_terminal_id {
+                    continue;
+                }
+                if let Some(found) = workers::get(tx, &row.id)?.filter(&launched) {
+                    return Ok(Some((row, found)));
+                }
+            }
+            Ok(None)
+        })?
+    };
+    let mut warnings = Vec::new();
+    let requested: Option<LaunchRequest> = source
+        .as_ref()
+        .and_then(|(row, _)| row.launch_requested.clone())
+        .and_then(|value| serde_json::from_value(value).ok());
+    let requested = match requested {
+        Some(requested) => requested,
+        None => {
+            let kind = attempt.agent_kind.clone().ok_or_else(|| {
+                PodError::new(
+                    ErrorCode::UnknownAgent,
+                    format!("Dispatch {dispatch} recorded no agent to launch"),
+                    &[&by_hand],
+                )
+            })?;
+            warnings.push(format!(
+                "pod did not launch the pane of {dispatch}; restarted {kind} with no model, effort, fast, or yolo"
+            ));
+            LaunchRequest {
+                agent: kind,
+                model: None,
+                effort: None,
+                fast: false,
+                yolo: false,
+            }
+        }
+    };
+    // Whatever the new start would refuse is refused here, while the old
+    // worker still runs: a preset that is gone, a limit, a taken handle.
+    let launch = engine.config.resolve_agent(
+        &requested.agent,
+        requested.model.as_deref(),
+        requested.effort.as_deref(),
+        requested.fast,
+        requested.yolo,
+    )?;
+    super::limits::check_replacing(engine, &launch.kind, &attempt.run_id, Some(dispatch))?;
+    if let Some(wanted) = handle {
+        let wanted = handle_for(wanted, None, &[]);
+        let held = engine.herdr.agent_get(&wanted)?;
+        // The old worker's own name is free once its pane closes.
+        if held.is_some_and(|agent| {
+            !(was_active && worker.pane_id.as_deref() == Some(agent.pane_id.as_str()))
+        }) {
+            return Err(PodError::new(
+                ErrorCode::Usage,
+                format!("handle {wanted} is already a live agent; nothing was stopped"),
+                &[&format!(
+                    "Pick a free name, or let pod choose: pod worker-restart --dispatch {dispatch}"
+                )],
+            ));
+        }
+    }
+    let current = source
+        .as_ref()
+        .is_some_and(|(_, row)| row.placement.as_ref().and_then(Value::as_str) == Some("current"));
+    let worktree = if current {
+        Worktree::Current
+    } else {
+        let Some(path) = worker.worktree_path.as_deref().map(PathBuf::from) else {
+            return Err(PodError::new(
+                ErrorCode::Usage,
+                format!("Dispatch {dispatch} recorded no worktree path"),
+                &[&format!(
+                    "Start it with its placement: pod worker-start --task {task_id} --agent {} --worktree <mode>",
+                    requested.agent
+                )],
+            ));
+        };
+        super::placement::check_path(&path)?;
+        Worktree::Path(path)
+    };
+    // A replacement keeps the number of workers in the worktree; restarting
+    // an attempt that already ended adds one, so another holder refuses it.
+    if let Worktree::Path(path) = &worktree
+        && !was_active
+    {
+        engine
+            .store
+            .read(|tx| refuse_busy_worktree(tx, engine.clock.now(), path))?;
+    }
+
+    let old = attempt.assignee_handle.clone().unwrap_or_default();
+    if was_active || worker.state == "stop_unknown" {
+        let stopped = stop(engine, dispatch)?;
+        if stopped.outcome == "stop_unknown" {
+            return Err(PodError::new(
+                ErrorCode::HerdrError,
+                format!(
+                    "the pane of {dispatch} could not be confirmed closed; no new worker was started"
+                ),
+                &[&format!("Retry: pod worker-restart --dispatch {dispatch}")],
+            ));
+        }
+        if stopped
+            .left_alone
+            .iter()
+            .any(|r| r == "pane_not_created_by_pod")
+        {
+            warnings.push(format!(
+                "the pane of {old} was not created by pod and stays open; stop its agent so two do not edit one folder"
+            ));
+        }
+    } else if worker.terminal_state == "reclaimable" {
+        warnings.push(format!(
+            "the old pane is still open; close it with pod worker-release --dispatch {dispatch}"
+        ));
+    }
+    let new_handle = match handle {
+        Some(handle) => handle.to_owned(),
+        None => restart_handle(
+            &old,
+            &engine
+                .herdr
+                .agent_list()?
+                .into_iter()
+                .map(|agent| agent.name)
+                .collect::<Vec<_>>(),
+        ),
+    };
+    let input = StartInput {
+        task: Some(task_id),
+        spec: None,
+        agent: Some(requested.agent),
+        terminal: None,
+        worktree,
+        name: None,
+        repo: None,
+        base_branch: None,
+        display_name: None,
+        comment: None,
+        setup: Setup::Run,
+        model: requested.model,
+        effort: requested.effort,
+        fast: requested.fast,
+        yolo: requested.yolo,
+        task_title: None,
+        deps: Vec::new(),
+        parent: None,
+        retry_of: None,
+        timeout_ms: None,
+        run: Some(attempt.run_id),
+        handle: Some(new_handle),
+        allow_shared_worktree: was_active,
+    };
+    let mut receipt = start(engine, input, Some(dispatch))?;
+    receipt.warnings.extend(warnings);
+    Ok(receipt)
+}
+
+/// `<old handle>-r<N>`, counting on from the old handle's own suffix and
+/// short enough that the suffix survives `handle_for`.
+fn restart_handle(old: &str, live: &[String]) -> String {
+    let (base, last) = old
+        .rsplit_once("-r")
+        .and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)))
+        .unwrap_or((old, 0));
+    (last + 1..)
+        .map(|n| {
+            let suffix = format!("-r{n}");
+            let kept: String = base.chars().take(28 - suffix.len()).collect();
+            format!("{}{suffix}", kept.trim_end_matches('-'))
+        })
+        .find(|candidate| !live.contains(candidate))
+        .expect("an unbounded counter finds a free handle")
 }
 
 /// `worker-stop` (`close_pane`) and `worker-abandon`. An active Dispatch is
@@ -2788,12 +3406,101 @@ fn task_not_found(task: &TaskId) -> PodError {
     )
 }
 
-fn terminal_busy(terminal: &str) -> PodError {
-    PodError::new(
+/// `terminal_busy` when the terminal already owns an active Dispatch.
+fn refuse_busy_terminal(engine: &Engine, terminal: &str) -> Result<()> {
+    let Some(row) = engine
+        .store
+        .read(|tx| dispatches::active_for_terminal(tx, terminal))?
+    else {
+        return Ok(());
+    };
+    Err(PodError::new(
         ErrorCode::TerminalBusy,
-        format!("terminal {terminal} already owns an active Dispatch"),
-        &["Wait for worker_done, or stop the active Dispatch before retrying."],
+        format!(
+            "terminal {terminal} already owns an active Dispatch: {}",
+            describe(&row, engine.clock.now())
+        ),
+        &[&format!(
+            "Wait for its worker_done, or stop it: pod worker-stop --dispatch {}",
+            row.id
+        )],
     )
+    .with_data("dispatchId", row.id.to_string()))
+}
+
+/// The agent `--terminal` or `--to` names.
+struct Target {
+    agent: AgentInfo,
+    pane: PaneInfo,
+    /// The worker's handle, as pod records it and the preamble names it.
+    handle: String,
+    /// What herdr is asked to prompt.
+    prompt: String,
+}
+
+/// Resolves a worker handle, a `term_...` ID, or a pane ID. herdr drops a
+/// finished agent's name, so a handle it no longer knows is looked up in the
+/// store, and counts only while that Dispatch's terminal still holds an agent.
+fn resolve_target(engine: &Engine, target: &str) -> Result<Target> {
+    let agent = match engine.herdr.agent_get(target)? {
+        Some(agent) => Some(agent),
+        None => {
+            let recorded = engine.store.read(|tx| {
+                Ok(dispatches::list(tx, usize::MAX)?
+                    .into_iter()
+                    .filter(|row| row.assignee_handle.as_deref() == Some(target))
+                    .max_by_key(|row| row.created_at)
+                    .and_then(|row| row.assignee_terminal_id))
+            })?;
+            let mut found = None;
+            for agent in engine.herdr.agent_list()? {
+                let terminal = engine
+                    .herdr
+                    .pane_get(&agent.pane_id)?
+                    .map(|pane| pane.terminal_id);
+                if agent.pane_id == target
+                    || terminal.as_deref() == Some(target)
+                    || (recorded.is_some() && terminal == recorded)
+                {
+                    found = Some(agent);
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let agent = agent.ok_or_else(|| {
+        PodError::new(
+            ErrorCode::UnknownAgent,
+            format!("no live agent matches {target} (a worker handle, term_ ID, or pane ID)"),
+            &["Run pod worker-list or herdr agent list, then retry with a live handle, term_ ID, or pane ID."],
+        )
+    })?;
+    let pane = engine.herdr.pane_get(&agent.pane_id)?.ok_or_else(|| {
+        PodError::new(
+            ErrorCode::HerdrError,
+            format!("pane {} for {target} was not found", agent.pane_id),
+            &["Inspect the agent with herdr agent list and retry."],
+        )
+    })?;
+    let (handle, prompt) = if agent.name.is_empty() {
+        let previous = engine
+            .store
+            .read(|tx| dispatches::latest_for_terminal(tx, &pane.terminal_id))?
+            .and_then(|row| row.assignee_handle);
+        (
+            previous.unwrap_or_else(|| agent.pane_id.clone()),
+            agent.pane_id.clone(),
+        )
+    } else {
+        (agent.name.clone(), agent.name.clone())
+    };
+    Ok(Target {
+        agent,
+        pane,
+        handle,
+        prompt,
+    })
 }
 
 /// A herdr agent name (spec 7.1): `<base>` or `<base>-<place>`, sanitized

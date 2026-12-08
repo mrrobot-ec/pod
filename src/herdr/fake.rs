@@ -42,12 +42,22 @@ struct State {
     /// Scripted `pane_process_info` answers; `Err` is herdr's failure message.
     process_info: BTreeMap<String, std::result::Result<ProcessInfo, String>>,
     agent_start_pid: Option<u32>,
+    /// Screens the next reads of a pane (`*`: any pane) show, one per read.
+    scripted_screens: BTreeMap<String, VecDeque<String>>,
+    /// The next `agent_start`: the agent comes up at a prompt with this
+    /// screen, and the call fails with the error when one is given.
+    blocked_launch: Option<(String, Option<String>)>,
+    /// What a failed `agent_start` leaves on the pane's screen.
+    start_failure_screen: Option<String>,
+    /// Panes whose agent shows a launch prompt instead of its input line.
+    prompting: std::collections::BTreeSet<String>,
     tab_panes: BTreeMap<String, u32>,
     metadata_error: Option<String>,
     agent_start_session: Option<(Option<String>, Option<std::path::PathBuf>)>,
     agent_start_argv: Vec<Vec<String>>,
     pane_send_text_error: Option<String>,
     render_sent_text: bool,
+    sent_texts: Vec<String>,
     transcript_echo: bool,
     setup_exit: Option<i32>,
     agent_statuses: BTreeMap<String, VecDeque<AgentStatus>>,
@@ -87,12 +97,17 @@ impl FakeHerdr {
                 shell_busy_reads: BTreeMap::new(),
                 process_info: BTreeMap::new(),
                 agent_start_pid: None,
+                scripted_screens: BTreeMap::new(),
+                blocked_launch: None,
+                start_failure_screen: None,
+                prompting: std::collections::BTreeSet::new(),
                 tab_panes: BTreeMap::new(),
                 metadata_error: None,
                 agent_start_session: None,
                 agent_start_argv: Vec::new(),
                 pane_send_text_error: None,
                 render_sent_text: true,
+                sent_texts: Vec::new(),
                 transcript_echo: false,
                 setup_exit: None,
                 agent_statuses: BTreeMap::new(),
@@ -327,6 +342,37 @@ impl FakeHerdr {
             .agent_start_pid = Some(pid);
     }
 
+    /// The next reads of `pane_id` (`*`: any pane without its own entry)
+    /// show these screens, one per read; later reads show the pane's own.
+    pub fn script_screens(&self, pane_id: &str, screens: &[&str]) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .scripted_screens
+            .entry(pane_id.to_owned())
+            .or_default()
+            .extend(screens.iter().map(|screen| (*screen).to_owned()));
+    }
+
+    /// The next `agent_start` brings the agent up `blocked` at a launch
+    /// prompt showing `screen`. With `error`, the call also fails with it,
+    /// as herdr answers `agent_not_ready` while keeping the agent's name. A
+    /// later scripted status that is not `blocked` clears the prompt.
+    pub fn block_next_launch(&self, screen: &str, error: Option<&str>) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .blocked_launch = Some((screen.to_owned(), error.map(str::to_owned)));
+    }
+
+    /// What a failing `agent_start` leaves on the pane's screen.
+    pub fn show_on_start_failure(&self, screen: &str) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .start_failure_screen = Some(screen.to_owned());
+    }
+
     /// A person splits another pane into `tab_id` (herdr gives pod no event
     /// for it; `tab_pane_count` shows it).
     pub fn split_into_tab(&self, tab_id: &str) {
@@ -400,6 +446,15 @@ impl FakeHerdr {
             .lock()
             .expect("fake herdr mutex poisoned")
             .pane_send_text_error = Some(message.to_owned());
+    }
+
+    /// Every text `pane_send_text` was given, in order.
+    pub fn sent_texts(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .sent_texts
+            .clone()
     }
 
     pub fn set_render_sent_text(&self, value: bool) {
@@ -641,9 +696,35 @@ impl Herdr for FakeHerdr {
         })
     }
 
-    fn pane_read(&self, pane_id: &str, _lines: u32) -> Result<String> {
+    /// As herdr does: the last `lines` rows, blank ones included. A pane no
+    /// agent owns and nothing has typed into shows a shell prompt.
+    fn pane_read(&self, pane_id: &str, lines: u32) -> Result<String> {
         self.record(format!("pane_read:{pane_id}"));
-        Ok(self.screen(pane_id))
+        let screen = {
+            let mut state = self.state.lock().expect("fake herdr mutex poisoned");
+            let key = if state.scripted_screens.contains_key(pane_id) {
+                pane_id
+            } else {
+                "*"
+            };
+            state
+                .scripted_screens
+                .get_mut(key)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| state.screens.get(pane_id).cloned())
+                .unwrap_or_else(|| {
+                    if state.panes.contains_key(pane_id) {
+                        "$ ".into()
+                    } else {
+                        String::new()
+                    }
+                })
+        };
+        let rows = screen.lines().count();
+        Ok(match rows.checked_sub(lines as usize) {
+            Some(skip) if skip > 0 => screen.lines().skip(skip).collect::<Vec<_>>().join("\n"),
+            _ => screen,
+        })
     }
 
     fn pane_send_text(&self, pane_id: &str, text: &str) -> Result<()> {
@@ -656,6 +737,7 @@ impl Herdr for FakeHerdr {
                 &["Inspect the scripted fake herdr failure."],
             ));
         }
+        state.sent_texts.push(text.to_owned());
         if state.render_sent_text {
             state
                 .screens
@@ -818,8 +900,16 @@ impl Herdr for FakeHerdr {
             .cloned())
     }
 
-    fn workspace_create(&self, folder: &Path, label: &str) -> Result<WorkspaceCreated> {
+    fn workspace_create(
+        &self,
+        folder: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<WorkspaceCreated> {
         self.record(format!("workspace_create:{}:{label}", folder.display()));
+        for (key, value) in env {
+            self.record(format!("workspace_env:{label}:{key}={value}"));
+        }
         let mut state = self.state.lock().expect("fake herdr mutex poisoned");
         let id = state.next_id;
         state.next_id += 1;
@@ -1026,12 +1116,22 @@ impl Herdr for FakeHerdr {
             )
         };
         if let Some(message) = error {
+            let mut state = self.state.lock().expect("fake herdr mutex poisoned");
+            if let Some(screen) = state.start_failure_screen.clone() {
+                state.screens.insert(pane_id.into(), screen);
+            }
             return Err(PodError::new(
                 crate::error::ErrorCode::HerdrError,
                 message,
                 &["Inspect the scripted fake herdr failure."],
             ));
         }
+        let blocked = self
+            .state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .blocked_launch
+            .take();
         let info = AgentInfo {
             name: name.into(),
             kind: kind.into(),
@@ -1049,6 +1149,21 @@ impl Herdr for FakeHerdr {
             .lock()
             .expect("fake herdr mutex poisoned")
             .agent_start_pid;
+        let mut info = info;
+        if let Some((screen, error)) = blocked {
+            let mut state = self.state.lock().expect("fake herdr mutex poisoned");
+            state.screens.insert(pane_id.into(), screen);
+            state.prompting.insert(pane_id.into());
+            info.status = AgentStatus::Blocked;
+            state.agents.insert(name.into(), info.clone());
+            if let Some(message) = error {
+                return Err(PodError::new(
+                    ErrorCode::HerdrError,
+                    message,
+                    &["Inspect the scripted fake herdr failure."],
+                ));
+            }
+        }
         Ok(AgentInfo {
             kind: detected.unwrap_or(info.kind.clone()),
             pid: start_pid.unwrap_or(info.pid),
@@ -1064,8 +1179,13 @@ impl Herdr for FakeHerdr {
             .get_mut(name)
             .and_then(VecDeque::pop_front);
         if let (Some(status), Some(agent)) = (scripted, state.agents.get_mut(name)) {
+            let answered = status != AgentStatus::Blocked;
             agent.status = status;
             agent.observed_at = Utc::now();
+            let (pane, kind) = (agent.pane_id.clone(), agent.kind.clone());
+            if answered && state.prompting.remove(&pane) {
+                state.screens.insert(pane, bare_prompt(&kind).to_owned());
+            }
         }
         Ok(state.agents.get(name).cloned())
     }

@@ -74,6 +74,7 @@ fn input(task: &TaskId, run: &RunId) -> StartInput {
         timeout_ms: Some(2_000),
         run: Some(run.clone()),
         handle: None,
+        allow_shared_worktree: false,
     }
 }
 

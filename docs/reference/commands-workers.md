@@ -13,8 +13,8 @@ Flags:
 | `--task <id>` | Start on an existing Task. One of `--task` or `--spec` is required. |
 | `--spec <text>` | Create a Task from this spec and start on it. |
 | `--agent <name>` | Agent to launch. Resolves in order: preset name, command alias, herdr agent kind (`claude`, `codex`, `grok`, or any other kind herdr supports). |
-| `--terminal <handle>` | Reuse this existing pane and agent instead of launching. One of `--agent` or `--terminal` is required. |
-| `--worktree <mode>` | `current` (default), `new-child`, `new-top-level`, `path:<path>`, or `branch:<name>`. `path:` to a folder herdr does not track as a worktree (another project) joins the workspace whose panes already sit in that folder, else creates a workspace named after the folder, so each project is its own space in the sidebar. |
+| `--terminal <target>` | Reuse this existing pane and agent instead of launching. `<target>` is a worker handle, a `term_...` ID, or a pane ID; a handle herdr has dropped is looked up in pod's store. One of `--agent` or `--terminal` is required. |
+| `--worktree <mode>` | `current` (default), `new-child`, `new-top-level`, `path:<path>`, or `branch:<name>`. `path:` to a folder herdr does not track as a worktree (another project) joins the workspace whose panes already sit in that folder, else creates a workspace named after the folder, so each project is its own space in the sidebar. A `path:` that does not exist, or is a file, is a usage error before anything is created. A folder that is not a Git work tree is a valid plain folder. |
 | `--name <x>` | Name for a new worktree (`new-child`, `new-top-level`). |
 | `--handle <x>` | The worker's handle (herdr agent name). Default: `<agent>-<worktree name>` for a worktree placement, else `<agent>`, with `-2`, `-3`, ... appended only while a live agent holds the name. A `--handle` that a live agent already holds is a usage error. |
 | `--repo <path:<path> \| name:<name>>` | Repository for a new worktree; required when the coordinator's folder is not in a Git repo. |
@@ -29,6 +29,7 @@ Flags:
 | `--retry-of <dispatch_id>` | Retry a failed Dispatch. Requires `--task`; valid only when the Task is `failed` or `blocked`; never inherits placement. |
 | `--timeout-ms <n>` | Bound for the start stages. |
 | `--run <id>` | Select the Run. |
+| `--allow-shared-worktree` | Start although another active worker holds the target worktree. Without it, a `path:` or `branch:` start (or a reuse of a pane from such a folder) is refused with `worktree_busy`. `current` and new worktrees are not checked. |
 | `--on <target>` | Recognized and refused with `remote_unsupported`. |
 
 Creation flags (`--name`, `--repo`, `--base-branch`, `--display-name`, `--comment`, `--setup`) are rejected for `current` and existing worktrees (usage error, exit 2).
@@ -36,6 +37,12 @@ Creation flags (`--name`, `--repo`, `--base-branch`, `--display-name`, `--commen
 Every worker's brief is written to `<state dir>/runs/<run>/preambles/<dispatch>.txt` (mode `0600`, effect `preamble_file`), whatever the kind or size, and a one-line pointer to it is submitted through herdr's `agent.prompt`, which types the text and Enter as one ordered submission. `launch.inject` on the receipt is `prompt` or `paste`, so a person can see which path ran. Before the first prompt pod waits for the agent to be `idle` or `done` (at most 20 s, then it prompts anyway; herdr queues typed text behind a running turn) and records the wait as the worker effect `preamble_waited_ms:<n>`. herdr's own `agent_prompted` is not proof that a still-starting terminal kept the text, so after `Submitted` pod reads the agent's transcript for up to 5 s: `preambleInput: delivered` means a user turn naming the brief file was seen (for a kind with no transcript reader, or no locatable transcript, it means herdr accepted the prompt, and the receipt warns `brief delivery unproven: no transcript for <kind>`). `agent_prompt_stalled`, or a transcript located without such a turn, is `preambleInput: rendered_unconfirmed` and is reported as `dispatched_unobserved`; the pointer is never typed again. Hand paste, with its idle-and-unchanged settle window (`POD_INPUT_SETTLE_MS` overrides the three seconds), the Claude Code tail rule and the Codex scrolled rule, runs only when herdr cannot prompt at all.
 
 The worker's tab is labelled `<handle> · <task title>` (the spec's first line when the Task has no title, 40 characters at most). Reuse (`--terminal`) relabels the tab for the new Task; a failed relabel does not fail the start.
+
+**Prompts at launch.** An agent that comes up at a prompt (`blocked`: an update menu, folder trust) does not fail the start. pod stores the `Blocked on a prompt` escalation with the screen, shows a herdr notification, and polls the agent for up to `launch_prompt_wait_ms` (default 120000, [config](config.md#defaults)). A person answers the prompt; pod types the brief once the agent is idle. Do not type the brief yourself. When the wait runs out the start fails at `inject`. `worker-start` can therefore run for about two minutes longer than `--timeout-ms`: give your own command timeout that much room. Every Codex worker also starts with `-c check_for_update_on_startup=false`, so Codex shows no update menu.
+
+**The new shell.** herdr types the launch command into the pane's shell. Tabs and spaces pod creates carry `DISABLE_AUTO_UPDATE=true` and `DISABLE_UPDATE_PROMPT=true`. The shell a new worktree opens with is herdr's and takes no environment, so pod declines oh-my-zsh's `Would you like to update?` question there (`n`, Enter); it answers no other question. The agent starts once the shell is in the foreground and its screen is the same on two reads 200 ms apart. A start whose screen then shows `command not found` or `no such file or directory` fails with `lastError: agent command not found: <that line>`.
+
+**Failed starts.** Every failed start stores a reason (`lastFailure`) and an `escalation` from `pod` in the Run mailbox: subject `Launch failed: <handle> (<stage>)`, or `Launch failed: <handle> blocked on a prompt`, with the last screen lines and a recommendation. When the worktree is known, the recommendation and `nextCommands` name [`pod worker-restart`](#pod-worker-restart---dispatch-id---handle-name). A Dispatch stopped while its start was still running keeps that ending and gets no brief.
 
 Stages, in order: preflight, placement, setup, pane, agent, inject, record. Exit 0 only when the worker is `ready`. herdr starts an agent only in a shell at its prompt, so the pane stage waits (at most 10 s, within `--timeout-ms`) for the new tab's shell to be in the foreground, and the agent stage retries herdr's "not an available shell" refusal within the same bound; a shell that never gets there fails the start at `pane`. The Dispatch's `agentKind` is the kind pod launched (a command alias keeps its kind, even when herdr first detects it as `unknown`). The inject stage submits the brief pointer through `agent.prompt`, falling back to the safe-input procedure (paste without submitting, confirm the text is visible on screen, then Enter); see [`send`](commands-messages.md#nudges-safe-input-and-the-wake-ladder).
 
@@ -75,7 +82,7 @@ A Claude worker is launched with `--session-id <uuid>` (unless its preset's argu
 
 `dispatched_unobserved` exits 1, because exit 0 is only for `ready`; the Dispatch stays recorded. It is a receipt outcome, not an error code.
 
-Errors: `task_not_found`, `task_not_startable` (data has `status` and `unmetDependencies`), `nested_worker_depth_exceeded`, `remote_unsupported`, `not_in_herdr`, `store_access_denied`. `limit_reached` and `budget_exceeded` refuse the start before any Dispatch is created (see below). `unknown_agent` (an `--agent` name that does not resolve), `launch_mapping_unsupported` (a `--model`, `--effort`, `--fast`, or `--yolo` flag the kind's launch table leaves empty; see config `[agents.<kind>]`), `terminal_busy` (a target terminal that already owns an active Dispatch), `herdr_unreachable`, `herdr_error`; all exit 1. A usage error (exit 2) for conflicting flags.
+Errors: `task_not_found`, `task_not_startable` (data has `status` and `unmetDependencies`), `nested_worker_depth_exceeded`, `remote_unsupported`, `not_in_herdr`, `store_access_denied`. `limit_reached` and `budget_exceeded` refuse the start before any Dispatch is created (see below). `unknown_agent` (an `--agent` name that does not resolve), `launch_mapping_unsupported` (a `--model`, `--effort`, `--fast`, or `--yolo` flag the kind's launch table leaves empty; see config `[agents.<kind>]`), `terminal_busy` (a target terminal that already owns an active Dispatch; the message names its ID, handle, status, and age), `worktree_busy` (an active worker already holds the `path:` or `branch:` worktree), `herdr_unreachable`, `herdr_error`; all exit 1. A usage error (exit 2) for conflicting flags.
 
 ### Limits and budget
 
@@ -163,6 +170,24 @@ Fences the Dispatch and closes only the exact supervised agent pane, and only wh
 
 On a Dispatch that already ended, `worker-stop` and `worker-abandon` change nothing (receipt `outcome: "unchanged"`), except that a `stop_unknown` stop retries its close. The fenced Dispatch is recorded `failed` (counting toward the circuit breaker, see [state machines](state-machines.md) D8) and the worker ends `reclaimable` so that `worker-release` can archive and account for it. Errors: `not_in_herdr`, `store_access_denied`. A `stop_unknown` outcome (pane close could not be confirmed) exits 1. Exit 0 otherwise.
 
+## `pod worker-restart --dispatch <id> [--handle <name>]`
+
+Replaces a worker in one step: stops the Dispatch exactly as `worker-stop` does, then starts a new worker for the same Task, in a new pane, with the recorded launch options (agent or preset, model, effort, fast, yolo) in the same folder. A worker started with `--worktree current` restarts in the Run's folder; any other restarts with `--worktree path:<its worktree>`, so setup does not run again. A Dispatch that reused a pane takes the options of the launch that first filled it.
+
+The new handle is `<old handle>-r<N>`, counting up, unless `--handle` is given. The receipt is `worker-start`'s, plus `restartedFrom`; `dispatchId` is the new Dispatch. The new Dispatch records the old one as `retryOfDispatchId`.
+
+```json
+{"dispatchId": "ctx_c4d510", "restartedFrom": "ctx_9d41e7", "handle": "terra-limiter-r1", "state": "ready"}
+```
+
+Restart works on an active Dispatch, and on an ended one whose Task is still `ready` (a failed launch). An old pane of an ended Dispatch stays open: close it with `worker-release`. Everything that can refuse is checked before the stop, so a refusal leaves the old worker running:
+
+- `task_not_startable`: the Dispatch completed, the Task has another active attempt, the Task is not `ready` (use `worker-start --retry-of`), or the stop would be the third counted failure and trip the circuit breaker. Each restart of an active worker counts one failure, as `worker-stop` does.
+- `usage`: the `--handle` is held by another live agent, or the recorded folder is gone.
+- The refusals of `worker-start`: `limit_reached`, `budget_exceeded`, `unknown_agent`, `launch_mapping_unsupported`, `worktree_busy`, `nested_worker_depth_exceeded`. The worker being replaced counts against no cap.
+
+A pane that cannot be confirmed closed returns `herdr_error` and starts nothing. Exit 0 only when the new worker is `ready`.
+
 ## `pod worker-abandon --dispatch <id>`
 
 Fences the Dispatch and touches no process or pane. Pending questions are closed. An active Dispatch is recorded with `termination_reason: canceled` when fenced; an accepted ending is never overwritten.
@@ -214,7 +239,7 @@ Low level: assigns a Task to an existing agent handle without launching anything
 | Flag | Meaning |
 |---|---|
 | `--task <id>` | Task to dispatch. |
-| `--to <handle>` | Target agent handle or terminal. |
+| `--to <target>` | Target worker handle, `term_...` ID, or pane ID. |
 | `--no-inject` | Record the Dispatch and type nothing; the caller pastes the preamble itself, usually with `--return-preamble`. |
 | `--inject` | Accepted for Orca's contract; injection is the default. A failed injection counts toward the circuit breaker. |
 | `--dry-run` | Validate and show what would happen; change nothing. |

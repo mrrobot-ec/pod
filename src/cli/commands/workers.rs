@@ -62,6 +62,18 @@ pub struct WorkerStartArgs {
     /// Worker handle; default `<agent>-<worktree name>` or `<agent>`.
     #[arg(long)]
     pub handle: Option<String>,
+    /// Start although another active worker holds the target worktree.
+    #[arg(long)]
+    pub allow_shared_worktree: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct WorkerRestartArgs {
+    #[arg(long)]
+    pub dispatch: String,
+    /// The new worker's handle; default `<old handle>-r<N>`.
+    #[arg(long)]
+    pub handle: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -177,18 +189,46 @@ pub fn worker_start(ctx: &Ctx, args: WorkerStartArgs) -> Result<()> {
         timeout_ms: args.timeout_ms,
         run: args.run.as_deref().map(RunId::from_str).transpose()?,
         handle: args.handle,
+        allow_shared_worktree: args.allow_shared_worktree,
     };
     let payload = serde_json::to_value(&input)
         .map_err(|error| PodError::store(format!("could not serialize worker-start: {error}")))?;
     let (receipt, replayed) = mutation(ctx, &engine, "worker-start", &payload, || {
         lifecycle::worker_start(&engine, input)
     })?;
+    emit_start(ctx, &engine, &receipt, replayed, None)
+}
+
+pub fn worker_restart(ctx: &Ctx, args: WorkerRestartArgs) -> Result<()> {
+    let engine = ctx.engine()?;
+    let dispatch = DispatchId::from_str(&args.dispatch)?;
+    let (receipt, replayed) = mutation(
+        ctx,
+        &engine,
+        "worker-restart",
+        &json!({"dispatch": &dispatch, "handle": &args.handle}),
+        || lifecycle::restart(&engine, &dispatch, args.handle.as_deref()),
+    )?;
+    emit_start(ctx, &engine, &receipt, replayed, Some(&dispatch))
+}
+
+/// The receipt of `worker-start` and `worker-restart`.
+fn emit_start(
+    ctx: &Ctx,
+    engine: &Engine,
+    receipt: &lifecycle::StartReceipt,
+    replayed: bool,
+    restarted_from: Option<&DispatchId>,
+) -> Result<()> {
     // Exit 0 only for a `ready` worker whose preamble was confirmed;
     // `dispatched_unobserved` exits 1 with the Dispatch still recorded.
     let ready = receipt.state == "ready" && receipt.outcome.is_none();
-    let view = lifecycle::show(&engine, &receipt.dispatch_id)?;
-    let mut value = serde_json::to_value(&receipt)
-        .map_err(|error| PodError::store(format!("could not serialize worker-start: {error}")))?;
+    let view = lifecycle::show(engine, &receipt.dispatch_id)?;
+    let mut value = serde_json::to_value(receipt)
+        .map_err(|error| PodError::store(format!("could not serialize the receipt: {error}")))?;
+    if let Some(previous) = restarted_from {
+        value["restartedFrom"] = to_json(previous)?;
+    }
     value["dispatch"] = to_json(view.dispatch)?;
     value["worker"] = to_json(view.worker)?;
     super::emit_mutation(ctx, &camel_rows(value), replayed)?;

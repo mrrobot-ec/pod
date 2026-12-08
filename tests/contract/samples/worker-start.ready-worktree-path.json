@@ -16,7 +16,7 @@
     "--agent",
     "claude",
     "--worktree",
-    "path:/Users/me/repo"
+    "path:{folder}"
   ],
   "id": "ffde1828-7517-4b12-af38-a80f05162122",
   "ok": true,

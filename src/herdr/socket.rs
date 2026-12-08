@@ -111,6 +111,13 @@ impl SocketHerdr {
     }
 }
 
+/// herdr's `env` object for a new shell.
+fn env_map(env: &[(&str, &str)]) -> Map<String, Value> {
+    env.iter()
+        .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
+        .collect()
+}
+
 fn expect_result_type(method: &str, result: Value, result_type: &str) -> Result<Value> {
     if result.get("type").and_then(Value::as_str) != Some(result_type) {
         return Err(herdr_error(format!(
@@ -263,10 +270,6 @@ impl Herdr for SocketHerdr {
         focus: bool,
         env: &[(&str, &str)],
     ) -> Result<TabInfo> {
-        let env: serde_json::Map<String, Value> = env
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
-            .collect();
         let result = self.expected(
             "tab.create",
             json!({
@@ -274,7 +277,7 @@ impl Herdr for SocketHerdr {
                 "label": name,
                 "cwd": cwd,
                 "focus": focus,
-                "env": env
+                "env": env_map(env)
             }),
             "tab_created",
         )?;
@@ -362,10 +365,15 @@ impl Herdr for SocketHerdr {
             .map(|pane| pane.workspace_id))
     }
 
-    fn workspace_create(&self, folder: &Path, label: &str) -> Result<WorkspaceCreated> {
+    fn workspace_create(
+        &self,
+        folder: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<WorkspaceCreated> {
         let result = self.expected(
             "workspace.create",
-            json!({"cwd": folder, "label": label, "focus": false}),
+            json!({"cwd": folder, "label": label, "focus": false, "env": env_map(env)}),
             "workspace_created",
         )?;
         let workspace: WireWorkspace = parse_field(&result, "workspace", "workspace.create")?;

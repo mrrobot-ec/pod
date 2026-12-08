@@ -140,6 +140,12 @@ fn observe_event(engine: &Engine, event: HerdrEvent, wake_now: bool) -> Result<(
     Ok(())
 }
 
+/// Rows read for a prompt. herdr returns the last N rows of a full-screen
+/// view, blank ones included, so a menu drawn at the top of a tall pane was
+/// missing from a 40-row read and the escalation quoted nothing (seen live
+/// 2026-11-11). The escalation keeps the last 40 rows that hold text.
+const PROMPT_ROWS: u32 = 200;
+
 /// The worker pane's last lines, read only for a `blocked` status: they go
 /// into the escalation pod stores for the prompt (spec 7.6). A read that
 /// fails costs the screen text and never the observation.
@@ -151,7 +157,7 @@ pub(crate) fn blocked_screen(
     if !matches!(status, AgentStatus::Blocked) {
         return None;
     }
-    engine.herdr.pane_read(pane_id, 40).ok()
+    engine.herdr.pane_read(pane_id, PROMPT_ROWS).ok()
 }
 
 /// Runs the commit hook for the mail an observation stored, exactly as a

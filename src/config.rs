@@ -44,6 +44,9 @@ pub struct Defaults {
     /// Minutes a dispatched worker may make no progress before pod stores a
     /// `stalled` escalation for it; `0` turns stall detection off.
     pub stall_minutes: u64,
+    /// How long `worker-start` waits, with the brief not yet typed, for a
+    /// person to answer a prompt a launching agent stopped at.
+    pub launch_prompt_wait_ms: u64,
     pub ask_timeout_ms: u64,
     /// Acknowledging a `worker_done` releases its worker, and `check --wait`
     /// first releases every acknowledged one (spec 7.4), closing the tab pod
@@ -58,6 +61,7 @@ impl Default for Defaults {
             nested_depth_max: 1,
             heartbeat_minutes: 5,
             stall_minutes: 8,
+            launch_prompt_wait_ms: 120_000,
             ask_timeout_ms: 600_000,
             auto_release: true,
         }
@@ -456,6 +460,8 @@ fn validate_command(kind: &str, command: &str) -> Result<()> {
     Ok(())
 }
 
+const CODEX_UPDATE_KEY: &str = "check_for_update_on_startup";
+
 pub fn launch_argv(launch: &Launch) -> Vec<String> {
     let table = launch
         .table
@@ -472,6 +478,18 @@ pub fn launch_argv(launch: &Launch) -> Vec<String> {
             .filter(|part| !launch.args.contains(part))
             .cloned(),
     );
+    // Codex's "Update available" menu opens before its input box and takes
+    // the brief (seen live 2026-10-28 and 2026-11-11). It goes on every
+    // Codex launch, whatever the launch table says, unless the preset or the
+    // table already sets the key.
+    if launch.kind == "codex"
+        && !argv
+            .iter()
+            .chain(&launch.args)
+            .any(|part| part.contains(CODEX_UPDATE_KEY))
+    {
+        argv.extend(["-c".to_owned(), format!("{CODEX_UPDATE_KEY}=false")]);
+    }
     if let Some(model) = &launch.model {
         argv.extend(
             table

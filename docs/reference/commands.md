@@ -2,7 +2,7 @@
 
 Commands follow spec section 6. This page covers conventions, Environment, Runs, Tasks, Gates, and Recovery. The rest are split out:
 
-- [Workers and low-level dispatch](commands-workers.md): `worker-start`, `worker-show`, `worker-read`, `worker-list`, `worker-stop`, `worker-abandon`, `worker-retain`, `worker-release`, `worker-gc`, `dispatch`, `dispatch-show`
+- [Workers and low-level dispatch](commands-workers.md): `worker-start`, `worker-show`, `worker-read`, `worker-list`, `worker-stop`, `worker-restart`, `worker-abandon`, `worker-retain`, `worker-release`, `worker-gc`, `dispatch`, `dispatch-show`
 - [Messages](commands-messages.md): `send`, `check`, `ask`, `reply`, `inbox`
 
 The spec fixes command names, flags, and the field names it mentions, but not full receipt layouts. Receipts use spec-named fields exactly and take the rest of their shape from the data model in spec section 5. The JSON examples on these pages match pod's output. The contract tests (spec section 17) compare the receipts with Orca's, and each difference from Orca is listed, with its reason, in `tests/contract/allowed-differences.toml`.
@@ -47,6 +47,7 @@ Every code in [errors.md](errors.md), with the commands on these pages that can 
 | `herdr_unreachable` | every command that talks to herdr (`worker-*`, `dispatch`, `send` and `check` nudges, `hook`) |
 | `herdr_error` | every command that talks to herdr |
 | `terminal_busy` | `worker-start --terminal`, `dispatch` |
+| `worktree_busy` | `worker-start`, `worker-restart` |
 | `unknown_agent` | `worker-start --agent` |
 | `launch_mapping_unsupported` | `worker-start --model`/`--effort`/`--fast`/`--yolo` |
 | `caller_mismatch` | `send`, `ask` (with `--from`) |

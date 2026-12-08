@@ -66,6 +66,7 @@ fn input(task: TaskId, run: RunId) -> StartInput {
         timeout_ms: Some(100),
         run: Some(run),
         handle: None,
+        allow_shared_worktree: false,
     }
 }
 
@@ -121,10 +122,17 @@ fn explicit_handle_wins_and_a_live_collision_is_a_usage_error() {
     assert_eq!(receipt.handle, "sol-advisor");
 }
 
+/// A `path:` placement needs a folder that exists.
+fn folder(env: &TestEnv, name: &str) -> std::path::PathBuf {
+    let path = env.tmp.path().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
 #[test]
 fn folder_placement_joins_the_workspace_whose_panes_sit_in_that_folder() {
     let (env, run, task) = seeded();
-    let monaco = env.tmp.path().join("monaco");
+    let monaco = folder(&env, "monaco");
     env.herdr.add_folder_workspace(&monaco, "ws_monaco");
     let mut start = input(task, run);
     start.worktree = Worktree::Path(monaco.clone());
@@ -144,7 +152,7 @@ fn folder_placement_joins_the_workspace_whose_panes_sit_in_that_folder() {
 #[test]
 fn folder_placement_creates_a_workspace_named_after_the_folder() {
     let (env, run, task) = seeded();
-    let monaco = env.tmp.path().join("monaco");
+    let monaco = folder(&env, "monaco");
     let mut start = input(task, run);
     start.worktree = Worktree::Path(monaco.clone());
     let receipt = lifecycle::worker_start(&env.engine, start).unwrap();
@@ -170,7 +178,7 @@ fn folder_placement_creates_a_workspace_named_after_the_folder() {
 #[test]
 fn path_placement_lists_the_targets_repository_not_the_focused_workspace() {
     let (env, run, task) = seeded();
-    let monaco = env.tmp.path().join("monaco");
+    let monaco = folder(&env, "monaco");
     let mut start = input(task, run.clone());
     start.worktree = Worktree::Path(monaco.clone());
     lifecycle::worker_start(&env.engine, start).unwrap();
@@ -181,7 +189,7 @@ fn path_placement_lists_the_targets_repository_not_the_focused_workspace() {
     );
     assert!(!calls.iter().any(|call| call == "worktree_list"));
 
-    let plain = env.tmp.path().join("plain");
+    let plain = folder(&env, "plain");
     env.herdr
         .fail_worktree_list("fatal: not a git repository (or any of the parent directories): .git");
     let mut start = input(new_task(&env, &run, "plain"), run.clone());
@@ -197,6 +205,7 @@ fn path_placement_lists_the_targets_repository_not_the_focused_workspace() {
             .contains(&format!("workspace_create:{}:plain", plain.display()))
     );
 
+    settle(&env, &receipt.dispatch_id);
     env.herdr.fail_worktree_list("herdr did not answer");
     let mut start = input(new_task(&env, &run, "third"), run);
     start.worktree = Worktree::Path(plain.clone());
@@ -1169,7 +1178,7 @@ fn reuse_rejects_worktree_and_existing_worktrees_get_a_new_tab() {
     let mut existing = input(task, run);
     env.herdr
         .add_worktree(&env.tmp.path().join("checkout"), "checkout");
-    existing.worktree = Worktree::Path(env.tmp.path().join("checkout"));
+    existing.worktree = Worktree::Path(folder(&env, "checkout"));
     let receipt = lifecycle::worker_start(&env.engine, existing).unwrap();
     assert_eq!(receipt.state, "ready");
     let worker = worker_row(&env, &receipt.dispatch_id);
@@ -2343,7 +2352,7 @@ fn a_session_shared_by_two_dispatches_is_spent_once() {
 fn placement_failures_do_not_count_toward_the_breaker() {
     let (env, run, task) = seeded();
     env.herdr.fail_worktree_list("herdr did not answer");
-    let target = env.tmp.path().join("elsewhere");
+    let target = folder(&env, "elsewhere");
     for _ in 0..3 {
         let mut start = input(task.clone(), run.clone());
         start.worktree = Worktree::Path(target.clone());

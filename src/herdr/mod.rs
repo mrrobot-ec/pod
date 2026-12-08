@@ -186,8 +186,14 @@ pub trait Herdr: Send + Sync {
     /// The workspace of a pane whose cwd is exactly `folder`, if any
     /// (herdr `pane.list`).
     fn workspace_for_folder(&self, folder: &Path) -> Result<Option<String>>;
-    /// A new, unfocused workspace rooted at `folder` (herdr `workspace.create`).
-    fn workspace_create(&self, folder: &Path, label: &str) -> Result<WorkspaceCreated>;
+    /// A new, unfocused workspace rooted at `folder` (herdr `workspace.create`),
+    /// whose first shell starts with `env` added to its environment.
+    fn workspace_create(
+        &self,
+        folder: &Path,
+        label: &str,
+        env: &[(&str, &str)],
+    ) -> Result<WorkspaceCreated>;
     /// Sets (`Some`) or clears (`None`) pod's `status` token in the
     /// workspace's sidebar metadata.
     fn workspace_report_metadata(&self, workspace_id: &str, status: Option<&str>) -> Result<()>;

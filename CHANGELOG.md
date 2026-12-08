@@ -16,11 +16,21 @@ All notable changes to this project are documented in this file. The format is b
 - Every "no Run is bound to this terminal" error names `pod run-use --id <run_id>` with up to three Runs that have live workers.
 - An answer `ask` returned is marked read, so it does not count as unread mail.
 - An ended worker is no longer nudged about its mailbox.
+- A Codex update menu or other launch prompt no longer fails the Dispatch at once.
+- The `Blocked on a prompt` escalation no longer has empty screen lines for a menu drawn at the top of a tall pane.
+- Codex's splash animation is no longer read as a person typing.
+- A shell question that ate the first letter of the launch command; the failure now says `agent command not found`.
+- `--worktree path:` to a folder that is not a Git repository works again with herdr 0.9.4.
 
 ### Changed
 
 - `send` to a Dispatch that has ended (by `dispatch:<id>` or handle) is refused with the new code `dispatch_settled` instead of storing mail nobody reads. A finished worker's own `send` and `ask` say when its Dispatch settled.
 - `reply` works for any message a live worker sent, not only for questions. Its receipt's `question` is null then.
+- Every Codex worker starts with `-c check_for_update_on_startup=false`.
+- Tabs and spaces pod creates set `DISABLE_AUTO_UPDATE` and `DISABLE_UPDATE_PROMPT`; pod declines oh-my-zsh's update question in a shell herdr opened.
+- `--terminal` and `dispatch --to` accept a worker handle, a `term_...` ID, or a pane ID.
+- `terminal_busy` names the active Dispatch, its status, its age, and the stop command.
+- A `--worktree path:` that does not exist or is a file is a usage error.
 
 ### Added
 
@@ -29,6 +39,10 @@ All notable changes to this project are documented in this file. The format is b
 - `board --split right|down` opens the board in a split of your pane instead of a new tab.
 - `worker_done` with unread mail stores an `Unread mail at worker_done` escalation and warns the worker.
 - A fenced `check --terminal` from a pane pod launched stores a `Worker idle without a dispatch` escalation, at most one per terminal per hour.
+- `pod worker-restart --dispatch <id> [--handle <name>]`: stop a worker and start the same Task again with the same launch options and folder.
+- `[defaults] launch_prompt_wait_ms` (default 120000): a launch that stops at a prompt is waited for, and the brief is typed once a person answers.
+- `--allow-shared-worktree` on `worker-start`, and the `worktree_busy` error for a second active worker in one worktree.
+- Every failed start stores a reason and a `Launch failed: <handle> ...` escalation.
 
 ## [0.2.11] - 2026-10-28
 

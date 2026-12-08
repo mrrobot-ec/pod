@@ -559,7 +559,8 @@ pub fn open_dagr(
 ) -> Result<String> {
     let cwd = board_file.parent().unwrap_or(Path::new("/"));
     let board = board_file.display().to_string();
-    let env = [("DAGR_RUN", board.as_str())];
+    let mut env = vec![("DAGR_RUN", board.as_str())];
+    env.extend(crate::engine::placement::SHELL_ENV);
     let caller_pane = engine.caller.as_ref().and_then(|c| c.pane_id.clone());
     let pane_id = match split {
         Some(side) => {

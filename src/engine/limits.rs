@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use crate::engine::{Engine, runs};
 use crate::error::{ErrorCode, PodError, Result};
-use crate::ids::RunId;
+use crate::ids::{DispatchId, RunId};
 use crate::usage::{UsageStore, Window};
 
 /// Usage records older than this prove nothing about the windows now.
@@ -18,15 +18,28 @@ const BUDGET_WARN_FRACTION: f64 = 0.8;
 /// Refuses with `limit_reached` when a fleet cap is hit or the vendor's usage
 /// is at the pause threshold.
 pub fn check(engine: &Engine, kind: &str, run: &RunId) -> Result<()> {
+    check_replacing(engine, kind, run, None)
+}
+
+/// [`check`] for a worker that takes the place of `replaced`
+/// (`worker-restart`), which therefore counts against no cap.
+pub fn check_replacing(
+    engine: &Engine,
+    kind: &str,
+    run: &RunId,
+    replaced: Option<&DispatchId>,
+) -> Result<()> {
     let limits = &engine.config.limits;
     if let Some(max) = limits.max_active_workers {
-        let current = engine.store.read(|tx| active_workers(tx, None))?;
+        let current = engine.store.read(|tx| active_workers(tx, None, replaced))?;
         if current >= max {
             return Err(limit_reached("max_active_workers", current, max));
         }
     }
     if let Some(max) = limits.max_active_per_kind.get(kind).copied() {
-        let current = engine.store.read(|tx| active_workers(tx, Some(kind)))?;
+        let current = engine
+            .store
+            .read(|tx| active_workers(tx, Some(kind), replaced))?;
         if current >= max {
             return Err(limit_reached(
                 &format!("max_active_per_kind:{kind}"),
@@ -127,12 +140,17 @@ fn usage_pause(kind: &str, window: &Window, threshold: f64) -> PodError {
 }
 
 /// Active workers in this session's store, optionally of one agent kind.
-fn active_workers(tx: &crate::store::Tx<'_>, kind: Option<&str>) -> Result<u32> {
+fn active_workers(
+    tx: &crate::store::Tx<'_>,
+    kind: Option<&str>,
+    except: Option<&DispatchId>,
+) -> Result<u32> {
     Ok(tx.0.query_row(
         "SELECT COUNT(*) FROM workers JOIN dispatches ON dispatches.id = workers.dispatch_id \
          WHERE workers.terminal_state = 'active' AND dispatches.status = 'dispatched' \
-         AND (?1 IS NULL OR dispatches.agent_kind = ?1)",
-        params![kind],
+         AND (?1 IS NULL OR dispatches.agent_kind = ?1) \
+         AND (?2 IS NULL OR dispatches.id <> ?2)",
+        params![kind, except.map(DispatchId::as_str)],
         |row| row.get(0),
     )?)
 }

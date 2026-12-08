@@ -3,8 +3,38 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
-use crate::error::{PodError, Result};
+use crate::error::{ErrorCode, PodError, Result};
 use crate::herdr::{TabInfo, WorktreeCreate};
+
+/// The environment of every shell pod types into: oh-my-zsh's "update?"
+/// question took the first key of the launch command, and the shell ran
+/// `laude` (seen live 2026-11-11).
+pub const SHELL_ENV: &[(&str, &str)] = &[
+    ("DISABLE_AUTO_UPDATE", "true"),
+    ("DISABLE_UPDATE_PROMPT", "true"),
+];
+
+/// herdr's words for a folder that is no repository: git's own until herdr
+/// 0.9.3, and herdr's `not_git_worktree` message since 0.9.4.
+const NOT_A_REPOSITORY: &[&str] = &["not a git repository", "inside a Git work tree"];
+
+/// A `path:` placement needs a folder that exists. Checked before anything is
+/// created; a folder that is no Git work tree is a valid plain folder.
+pub fn check_path(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let problem = if path.exists() {
+        "is a file, not a folder"
+    } else {
+        "does not exist"
+    };
+    Err(PodError::new(
+        ErrorCode::Usage,
+        format!("--worktree path:{} {problem}", path.display()),
+        &["Name an existing folder: pod worker-start --worktree path:<folder> ..."],
+    ))
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -142,7 +172,13 @@ pub fn place(
             let listing = match engine.herdr.worktree_list(Some(path)) {
                 Ok(listing) => Some(listing),
                 // The target itself is no repository: a plain folder.
-                Err(error) if error.message.contains("not a git repository") => None,
+                Err(error)
+                    if NOT_A_REPOSITORY
+                        .iter()
+                        .any(|text| error.message.contains(text)) =>
+                {
+                    None
+                }
                 Err(error) => {
                     return Err(at_step(
                         &format!("herdr worktree.list in {}", path.display()),
@@ -261,7 +297,7 @@ fn folder(engine: &Engine, kind: &Worktree, path: &Path) -> Result<Placement> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("worker");
-    let created = engine.herdr.workspace_create(path, label)?;
+    let created = engine.herdr.workspace_create(path, label, SHELL_ENV)?;
     Ok(Placement {
         kind: kind.clone(),
         workspace_id: created.workspace_id,

@@ -1313,7 +1313,12 @@ impl Herdr for MinimalHerdr {
     fn workspace_for_folder(&self, _: &Path) -> Result<Option<String>> {
         self.unsupported()
     }
-    fn workspace_create(&self, _: &Path, _: &str) -> Result<pod::herdr::WorkspaceCreated> {
+    fn workspace_create(
+        &self,
+        _: &Path,
+        _: &str,
+        _: &[(&str, &str)],
+    ) -> Result<pod::herdr::WorkspaceCreated> {
         self.unsupported()
     }
     fn tab_pane_count(&self, _: &str) -> Result<Option<u32>> {

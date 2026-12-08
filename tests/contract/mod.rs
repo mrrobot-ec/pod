@@ -483,7 +483,11 @@ fn check_sample(name: &str) {
     let sample = load_sample(name);
     let allowed = Allowed::load().for_command(&sample.command);
     let env = PodEnv::new();
-    let mut bindings = BTreeMap::new();
+    // `{folder}` is a real folder: `--worktree path:` refuses a missing one.
+    let mut bindings = BTreeMap::from([(
+        "folder".to_owned(),
+        env.tmp.path().to_string_lossy().into_owned(),
+    )]);
     for (index, step) in sample.setup.iter().enumerate() {
         let output = if let Some(seed) = &step.seed_worker {
             let task = substitute(std::slice::from_ref(&seed.task), &bindings).remove(0);
@@ -686,7 +690,7 @@ fn sample_argv_parse_as_pod_commands() {
     use clap::Parser;
     for name in sample_names() {
         let sample = load_sample(&name);
-        let mut bindings = BTreeMap::new();
+        let mut bindings = BTreeMap::from([("folder".to_owned(), "/tmp".to_owned())]);
         let steps = sample.setup.iter().map(|step| (&step.args, &step.bind));
         let empty = BTreeMap::new();
         for (args, bind) in steps.chain([(&sample.args, &empty)]) {

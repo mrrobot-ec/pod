@@ -234,6 +234,8 @@ launch = { model = ["--model", "{model}"], effort = [], fast = [], yolo = ["--yo
         vec![
             "codex",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "-m",
             "gpt-5.6-terra",
             "-c",
@@ -270,6 +272,8 @@ fn launch_argv_codex_and_claude() {
         [
             "codex-bin",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "-m",
             "gpt-x",
             "-c",
@@ -314,12 +318,27 @@ fn config_fast_is_codex_only_and_parses_from_preset() {
     assert!(codex.fast);
     assert_eq!(
         launch_argv(&codex),
-        ["codex", "--no-daemon", "-c", "service_tier=\"fast\""]
+        [
+            "codex",
+            "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
+            "-c",
+            "service_tier=\"fast\""
+        ]
     );
     let plain = config
         .resolve_agent("codex", None, None, false, false)
         .unwrap();
-    assert_eq!(launch_argv(&plain), ["codex", "--no-daemon"]);
+    assert_eq!(
+        launch_argv(&plain),
+        [
+            "codex",
+            "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false"
+        ]
+    );
     for kind in ["claude", "opencode"] {
         let error = config
             .resolve_agent(kind, None, None, true, false)
@@ -349,6 +368,8 @@ fn config_fast_is_codex_only_and_parses_from_preset() {
         [
             "codex",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "-m",
             "gpt-5.6-sol",
             "-c",
@@ -369,6 +390,8 @@ fn config_yolo_maps_to_each_agents_bypass_flag_and_parses_from_preset() {
         [
             "codex",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "--dangerously-bypass-approvals-and-sandbox"
         ]
     );
@@ -382,7 +405,15 @@ fn config_yolo_maps_to_each_agents_bypass_flag_and_parses_from_preset() {
     let plain = config
         .resolve_agent("codex", None, None, false, false)
         .unwrap();
-    assert_eq!(launch_argv(&plain), ["codex", "--no-daemon"]);
+    assert_eq!(
+        launch_argv(&plain),
+        [
+            "codex",
+            "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false"
+        ]
+    );
     let error = config
         .resolve_agent("opencode", None, None, false, true)
         .unwrap_err();
@@ -401,6 +432,8 @@ fn config_yolo_maps_to_each_agents_bypass_flag_and_parses_from_preset() {
         [
             "codex",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "--dangerously-bypass-approvals-and-sandbox"
         ]
     );
@@ -810,7 +843,15 @@ fn every_codex_launch_runs_without_the_shared_daemon() {
     let codex = Config::default()
         .resolve_agent("codex", None, None, false, false)
         .unwrap();
-    assert_eq!(launch_argv(&codex), ["codex", "--no-daemon"]);
+    assert_eq!(
+        launch_argv(&codex),
+        [
+            "codex",
+            "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false"
+        ]
+    );
     let config = toml_config(
         r#"
 [presets.live]
@@ -821,7 +862,15 @@ args = ["--no-daemon"]
     let preset = config
         .resolve_agent("live", None, None, false, false)
         .unwrap();
-    assert_eq!(launch_argv(&preset), ["codex", "--no-daemon"]);
+    assert_eq!(
+        launch_argv(&preset),
+        [
+            "codex",
+            "-c",
+            "check_for_update_on_startup=false",
+            "--no-daemon"
+        ]
+    );
     let config = toml_config(
         r#"
 [agents.codex]
@@ -833,7 +882,12 @@ launch = { always = [], yolo = ["--dangerously-bypass-approvals-and-sandbox"] }
         .unwrap();
     assert_eq!(
         launch_argv(&own),
-        ["codex", "--dangerously-bypass-approvals-and-sandbox"]
+        [
+            "codex",
+            "-c",
+            "check_for_update_on_startup=false",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ]
     );
     let claude = Config::default()
         .resolve_agent("claude", None, None, false, false)
@@ -885,6 +939,8 @@ launch = { model = ["--model", "{model}"] }
         vec![
             "codex",
             "--no-daemon",
+            "-c",
+            "check_for_update_on_startup=false",
             "--model",
             "gpt-5.6",
             "-c",

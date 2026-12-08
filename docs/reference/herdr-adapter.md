@@ -56,6 +56,7 @@ next_steps: ["herdr status server"] }`, except:
 | `pane_close` | `pane.close {pane_id}` → `ok`. |
 | `tab_create` | `tab.create {workspace_id,label,cwd,focus,env:{}}` → `tab_created.tab.tab_id` plus `root_pane.pane_id`. |
 | `pane_split` | `pane.split {target_pane_id,direction,cwd,focus:false,env:{}}` → `pane_info.pane` (the new pane; seen on herdr 0.9.4). `direction` is `right` or `down`. |
+| `workspace_create` | `workspace.create {cwd,label,focus:false,env}` → the workspace, its first tab, and root pane. `worktree.create` takes no `env`. |
 | `tab_close` | `tab.close {tab_id}` → `ok`. |
 | `workspace_get` | `workspace.get {workspace_id}` → ID, label, optional worktree checkout path, and `tab_count`, `pane_count`, and `agent_status` when herdr reports them; confirmed missing targets are `None`. |
 | `workspace_close` | `workspace.close {workspace_id}` → `ok`; returns whether herdr closed the space. Used by release for a space herdr opened for the placement, only when `workspace_get` shows one tab, one pane, and no agent. The error code `workspace_group_close_required` means linked worktree spaces of that repository are still open: it returns false, closes nothing, and pod never passes `close_group` (the group is not pod's to close). Release lists the refusal as `workspace_group_open:<id>` and retries at the next release in the Run. Any other error is a warning. |
@@ -66,7 +67,7 @@ next_steps: ["herdr status server"] }`, except:
 | `agent_start` | `agent.start {name,kind,pane_id,args,timeout_ms}` → `agent_started.agent`; then `pane.process_info` supplies the foreground PID. `args` are the arguments after the executable: herdr runs the kind's own executable and appends them, so pod never includes the command name (an extra leading word reaches the agent as its first prompt). |
 | `agent_get` | `agent.get {target}` → `agent_info.agent`; confirmed missing targets are `None`. |
 | `agent_list` | `agent.list {}` → each `agent_list.agents[]`, with `pane.process_info` supplying its PID. |
-| `agent_prompt` | `agent.prompt {target,text,wait}` → `Submitted`; the semantic error outcomes are listed above. `wait_ms` becomes `wait:{timeout_ms,until:["working","blocked"]}`, so herdr returns once the turn is observed instead of when it settles. herdr types the text **and Enter** as one submission, so it is the primary path for the brief pointer and every nudge: At launch the brief waits first for `agent_get` to report the agent `idle` or `done` (polled every 250 ms, at most `ready_wait`, 20 s; `blocked` ends the wait; the milliseconds waited are the worker effect `preamble_waited_ms`). `Submitted` is `delivered` once the agent's transcript shows a user turn naming the brief file (see [`worker-start`](commands-workers.md)), `Blocked` is `skipped`, and `Stalled` (Enter already pressed, no turn seen) is `rendered_unconfirmed`, never a second paste. Any other herdr error (an agent herdr cannot prompt) falls back to the 8.2 safe-input procedure, which uses `pane_send_text`, `pane_read`, then `pane_send_keys(["Enter"])`; a transport error (`herdr_unreachable`) fails the input with no paste, since the text may already have gone in. A nudge from the tab bar passes no `wait_ms`, so herdr answers at submission and the bar's 5-second timeout holds. |
+| `agent_prompt` | `agent.prompt {target,text,wait}` → `Submitted`; the semantic error outcomes are listed above. `wait_ms` becomes `wait:{timeout_ms,until:["working","blocked"]}`, so herdr returns once the turn is observed instead of when it settles. herdr types the text **and Enter** as one submission, so it is the primary path for the brief pointer and every nudge: At launch the brief waits first for `agent_get` to report the agent `idle` or `done` (polled every 250 ms, at most `ready_wait`, 20 s; `blocked` extends the wait to `launch_prompt_wait_ms`; the milliseconds waited are the worker effect `preamble_waited_ms`). `Submitted` is `delivered` once the agent's transcript shows a user turn naming the brief file (see [`worker-start`](commands-workers.md)), `Blocked` is waited out at launch and is `skipped` otherwise, and `Stalled` (Enter already pressed, no turn seen) is `rendered_unconfirmed`, never a second paste. Any other herdr error (an agent herdr cannot prompt) falls back to the 8.2 safe-input procedure, which uses `pane_send_text`, `pane_read`, then `pane_send_keys(["Enter"])`; a transport error (`herdr_unreachable`) fails the input with no paste, since the text may already have gone in. A nudge from the tab bar passes no `wait_ms`, so herdr answers at submission and the bar's 5-second timeout holds. |
 | `agent_read` | `agent.read` with `source=recent_unwrapped`, text format, ANSI stripped, and `lines` → `pane_read.read.text`. |
 | `events_subscribe` | Subscribes to `pane.exited`, `pane.closed`, and one `pane.agent_status_changed` per requested pane. herdr delivers the global ones under their `EventKind` names, `{"event":"pane_exited","data":{"type":"pane_exited","pane_id","workspace_id"}}` (likewise `pane_closed`), and the pane-scoped one as `pane.agent_status_changed`; the adapter accepts both spellings of each. Global close/exit events are filtered to the requested pane IDs in the adapter. |
 
@@ -90,6 +91,19 @@ Observed against an isolated `herdr server` (own `HOME`,
   `working`/`blocked` state follows within 5 s of submission. No agent ran on
   that server; the live test `live_agent_prompt_stalled_is_reported` (below)
   covers this case.
+
+## Live behaviour on herdr 0.9.4
+
+- `worktree.list` on a folder that is not a repository answers error code
+  `not_git_worktree`, message `Herdr worktree actions require a path inside a
+  Git work tree`. Earlier herdr passed git's `not a git repository` through.
+  Placement accepts both texts as "a plain folder".
+- `pane.read` of a full-screen (alternate screen) view returns the last N rows
+  of the view, blank ones included. A menu at the top of a tall pane is missing
+  from a short read, so pod reads 200 rows for a prompt.
+- `agent.start` types the command and Enter into the pane's interactive shell.
+  For an agent that comes up at a prompt it answers `agent_not_ready` and keeps
+  the agent's name; pod then waits at the inject stage.
 
 ## Section 19 confirmations on herdr 0.9.3
 
@@ -174,7 +188,8 @@ Observed against an isolated `herdr server` (own `HOME`,
 
 ## Fake
 
-`FakeHerdr` records every call, stores panes/screens/agents, scripts agent
+`FakeHerdr` records every call, stores panes/screens/agents (a launch can be
+scripted to come up at a prompt, and screens can be scripted read by read), scripts agent
 status and prompt outcomes in FIFO order, records submitted screen text when
 `Enter` is sent, and delivers queued events in FIFO order, filtered to the
 subscribed panes like the socket stream (events for other panes stay queued).
