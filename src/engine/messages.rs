@@ -2,12 +2,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::engine::{Engine, groups, questions, receipts, tasks};
+use crate::engine::{Engine, groups, notices, questions, receipts, runs as engine_runs, tasks};
 use crate::error::{ErrorCode, PodError, Result};
 use crate::identity::Caller;
 use crate::ids::{DispatchId, MessageId, RequestId, RunId, TaskId, new_id};
 use crate::store::Tx;
-use crate::store::rows::{dispatches, messages, runs, tasks as task_rows};
+use crate::store::rows::{dispatches, messages, runs, tasks as task_rows, workers};
 
 pub use crate::engine::tasks::Settlement;
 pub use crate::store::rows::dispatches::DispatchRow;
@@ -167,10 +167,19 @@ pub fn mailbox_for(engine: &Engine, to: Option<&str>) -> Result<String> {
     engine.store.read(|tx| {
         let context = sender_context(tx, caller.map(|caller| caller.terminal_id.as_str()))?;
         if to.is_none() && context.is_none() {
-            return Err(PodError::usage(match caller {
-                None => "outside herdr there is no caller Run; pass --run <id>",
-                Some(_) => "this terminal is bound to no Run; pass --run <id>",
-            }));
+            let Some(caller) = caller else {
+                return Err(PodError::usage(
+                    "outside herdr there is no caller Run; pass --run <id>",
+                ));
+            };
+            if let Some(ended) = ended_dispatch(tx, &caller.terminal_id)? {
+                return Err(settled_sender(ErrorCode::InvalidRecipient, &ended));
+            }
+            return Err(engine_runs::with_rebind_steps(
+                tx,
+                &caller.terminal_id,
+                PodError::usage("this terminal is bound to no Run; pass --run <id>"),
+            )?);
         }
         resolve_mailbox(tx, context.as_ref(), to).map(|(mailbox, _)| mailbox)
     })
@@ -271,7 +280,11 @@ pub fn send_in(
     );
     // A refused lifecycle message is still stored for the coordinator,
     // rewritten as a high-priority status (8.1). Other refusals store nothing.
-    let refuse = |run: Option<&RunId>, from: &str, error: PodError| -> Result<SendOutcome> {
+    let refuse = |run: Option<&RunId>,
+                  from: &str,
+                  dispatch: Option<&DispatchRow>,
+                  error: PodError|
+     -> Result<SendOutcome> {
         let stored = match (lifecycle, run) {
             (true, Some(run)) => {
                 let reason = error_code(&error.code);
@@ -289,6 +302,7 @@ pub fn send_in(
                 row.priority = "high".to_owned();
                 row.rejected_reason = Some(reason);
                 messages::insert(tx, &row)?;
+                report_refusal(tx, now, run, from, dispatch, &error, &row)?;
                 Some(StoredRefusal {
                     run_id: run.clone(),
                     mailbox: row.mailbox.clone(),
@@ -309,6 +323,7 @@ pub fn send_in(
         return refuse(
             Some(&context.run_id),
             &sender,
+            None,
             PodError::new(
                 ErrorCode::CallerMismatch,
                 "--from does not match the resolved caller",
@@ -322,10 +337,13 @@ pub fn send_in(
             return refuse(
                 context_run.as_ref(),
                 &sender,
+                None,
                 invalid_recipient("lifecycle messages cannot target groups"),
             );
         }
-        let context = context.ok_or_else(unbound_sender)?;
+        let Some(context) = context else {
+            return Err(unbound_caller(tx, &caller.terminal_id)?);
+        };
         let targets = groups::resolve_group(tx, &context.run_id, group, &caller.terminal_id)?;
         let thread = input.thread_id.clone().unwrap_or_else(|| new_id("thread_"));
         let mut ids = Vec::with_capacity(targets.len());
@@ -354,7 +372,10 @@ pub fn send_in(
     }
 
     if !lifecycle {
-        let context = context.ok_or_else(unbound_sender)?;
+        let Some(context) = context else {
+            return Err(unbound_caller(tx, &caller.terminal_id)?);
+        };
+        refuse_settled(tx, &context.run_id, input.to.as_deref())?;
         let (mailbox, run) = resolve_mailbox(tx, Some(&context), input.to.as_deref())?;
         let row = message_row(
             &run,
@@ -387,14 +408,15 @@ pub fn send_in(
         } else {
             caller_fenced("the lifecycle message does not name an active Dispatch")
         };
-        return refuse(context_run.as_ref(), &sender, error);
+        return refuse(context_run.as_ref(), &sender, None, error);
     };
     // Identity first (3.4): only the Dispatch's own terminal may report on it,
     // whether the Dispatch is active, settled, or fenced.
     let owner = dispatch.assignee_terminal_id.as_deref() == Some(caller.terminal_id.as_str());
     let handle = dispatch.assignee_handle.clone().unwrap_or_default();
     let from = if owner { handle.clone() } else { sender };
-    let refuse_here = |error: PodError| refuse(Some(&dispatch.run_id), &from, error);
+    let refuse_here =
+        |error: PodError| refuse(Some(&dispatch.run_id), &from, Some(&dispatch), error);
     if !owner {
         return refuse_here(caller_fenced(
             "the caller terminal does not own this Dispatch",
@@ -439,9 +461,9 @@ pub fn send_in(
             }
             return refuse_here(inactive_dispatch());
         }
-        return refuse_here(caller_fenced("the Dispatch is no longer active"));
+        return refuse_here(settled_sender(ErrorCode::CallerFenced, &dispatch));
     }
-    let warning = match process_identity(engine, &dispatch, caller.pid) {
+    let warning = match process_identity(engine, tx, &dispatch, caller.pid)? {
         Identity::Verified => None,
         Identity::Fallback(warning) => Some(warning),
         Identity::Mismatch => {
@@ -567,6 +589,9 @@ fn accept_lifecycle(
         row.delivered_at = Some(now);
     }
     messages::insert(tx, &row)?;
+    if settled.is_some() {
+        warnings.extend(report_unread_mail(tx, now, dispatch, handle)?);
+    }
     Ok(SendOutcome::Stored(SendReceipt {
         message_ids: vec![row.id],
         mailbox,
@@ -768,13 +793,27 @@ fn validate_input(input: &SendInput) -> Result<()> {
     Ok(())
 }
 
-fn process_identity(engine: &Engine, dispatch: &DispatchRow, caller_pid: u32) -> Identity {
+fn process_identity(
+    engine: &Engine,
+    tx: &Tx<'_>,
+    dispatch: &DispatchRow,
+    caller_pid: u32,
+) -> Result<Identity> {
     let Some(agent_pid) = dispatch.assignee_pid else {
-        return Identity::Fallback(
+        return Ok(Identity::Fallback(
             "agent process ID unavailable; terminal identity fallback used".into(),
-        );
+        ));
     };
-    match proc_ancestor(agent_pid, caller_pid) {
+    let ancestor = proc_ancestor(agent_pid, caller_pid);
+    if ancestor == Some(true) {
+        return Ok(Identity::Verified);
+    }
+    // The recorded process has exited: the system reads the caller's whole
+    // chain but not that process. It proves nothing about who calls now.
+    if ancestor == Some(false) && parent_pid(agent_pid).is_none() {
+        return re_anchor(engine, tx, dispatch, agent_pid, caller_pid);
+    }
+    Ok(match ancestor {
         Some(true) => Identity::Verified,
         // Not a descendant, but on the agent's terminal: a background job
         // the agent started (`nohup ... &`) that the system reparented when
@@ -798,13 +837,76 @@ fn process_identity(engine: &Engine, dispatch: &DispatchRow, caller_pid: u32) ->
                 && info.pids.contains(&agent_pid)
                 && info.pids.contains(&caller_pid)
             {
-                return Identity::Verified;
+                return Ok(Identity::Verified);
             }
             Identity::Fallback(
                 "process ancestry unavailable; terminal identity fallback used".into(),
             )
         }
+    })
+}
+
+/// The recorded agent pid `old` is gone. Often it never was the agent: the
+/// pane's foreground job read right after `agent.start` can be a shell
+/// start-up process (3,906 refusals seen by 2026-11-15). The caller is
+/// accepted when it runs under the shell of the Dispatch's own pane, and the
+/// pane's agent process becomes the recorded one. Another agent session in
+/// that pane is a real identity change.
+fn re_anchor(
+    engine: &Engine,
+    tx: &Tx<'_>,
+    dispatch: &DispatchRow,
+    old: u32,
+    caller_pid: u32,
+) -> Result<Identity> {
+    let fallback = |why: &str| {
+        Ok(Identity::Fallback(format!(
+            "the recorded agent process {old} is gone and {why}; terminal identity used"
+        )))
+    };
+    let worker = workers::get(tx, &dispatch.id)?;
+    let Some(pane) = worker.as_ref().and_then(|worker| worker.pane_id.as_deref()) else {
+        return fallback("the worker has no recorded pane");
+    };
+    let Ok(info) = engine.herdr.pane_process_info(pane) else {
+        return fallback("the worker's pane cannot be read");
+    };
+    if let Some(recorded) = worker
+        .as_ref()
+        .and_then(|worker| worker.session_id.as_deref())
+        && let Ok(agents) = engine.herdr.agent_list()
+        && agents.iter().any(|agent| {
+            agent.pane_id == pane
+                && agent
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| session != recorded)
+        })
+    {
+        return Ok(Identity::Mismatch);
     }
+    // Every process descends from pid 1, so it proves nothing as a shell.
+    if info.shell_pid <= 1 {
+        return fallback("the pane's shell process is unknown");
+    }
+    match proc_ancestor(info.shell_pid, caller_pid) {
+        Some(true) => {}
+        Some(false) if shares_controlling_terminal(info.shell_pid, caller_pid) => {
+            return fallback("the pod process runs on the pane's terminal");
+        }
+        Some(false) => return Ok(Identity::Mismatch),
+        None => return fallback("process ancestry cannot be read"),
+    }
+    let agent = info.foreground_pid;
+    if agent != info.shell_pid
+        && agent != caller_pid
+        && proc_ancestor(agent, caller_pid) == Some(true)
+    {
+        dispatches::update_assignee_pid(tx, &dispatch.id, Some(agent))?;
+    }
+    Ok(Identity::Fallback(format!(
+        "the recorded agent process {old} is gone; the caller runs in the worker's pane and was accepted"
+    )))
 }
 
 /// Whether two live processes have the same controlling terminal, as `ps`
@@ -906,6 +1008,207 @@ fn parent_pid(_pid: u32) -> Option<u32> {
     None
 }
 
+/// Tells the coordinator about a refusal the worker will not recover from by
+/// itself: it was told to stop and go idle, and a `status` that looks like
+/// its last heartbeat is easy to miss (a worker sat idle for 5 hours,
+/// 2026-11-15). Refusals the worker can correct and resend are left alone.
+fn report_refusal(
+    tx: &Tx<'_>,
+    now: DateTime<Utc>,
+    run: &RunId,
+    from: &str,
+    dispatch: Option<&DispatchRow>,
+    error: &PodError,
+    refused: &MessageRow,
+) -> Result<()> {
+    if !matches!(
+        error.code,
+        ErrorCode::WorkerIdentityChanged | ErrorCode::CallerFenced | ErrorCode::InactiveDispatch
+    ) {
+        return Ok(());
+    }
+    let code = error_code(&error.code);
+    let about = dispatch.map_or_else(|| from.to_owned(), |row| row.id.to_string());
+    let recommendation = match dispatch {
+        Some(row) => format!(
+            "Run pod worker-show --dispatch {id} and pod worker-read --dispatch {id}. The sender was told to stop: if it is this Dispatch's worker and the work is unfinished, start the task again (run pod worker-stop --dispatch {id} first while the Dispatch is still active).",
+            id = row.id
+        ),
+        None => "Run pod worker-list to find the sender and check that it has a current Dispatch."
+            .to_owned(),
+    };
+    notices::store_hourly(
+        tx,
+        now,
+        notices::Notice {
+            run,
+            reason: "refused_report",
+            key: format!("{about}:{code}"),
+            dispatch: dispatch.map(|row| &row.id),
+            task: dispatch.map(|row| &row.task_id),
+            subject: format!("Refused report from {from}: {code}"),
+            body: format!(
+                "pod refused a message from {from}: {}.\nRefused subject: {}\nThe message is stored as {} (type status).",
+                error.message, refused.subject, refused.id
+            ),
+            evidence: refused.id.to_string(),
+            recommendation,
+        },
+    )?;
+    Ok(())
+}
+
+/// Mail still unread when `worker_done` settles the Dispatch is mail its
+/// worker will never act on (a follow-up that crossed the report, 2026-11-11):
+/// the coordinator gets one escalation and the worker the same warning.
+fn report_unread_mail(
+    tx: &Tx<'_>,
+    now: DateTime<Utc>,
+    dispatch: &DispatchRow,
+    handle: &str,
+) -> Result<Option<String>> {
+    let unread = messages::select(
+        tx,
+        &format!("dispatch:{}", dispatch.id),
+        &[],
+        true,
+        100,
+        false,
+    )?;
+    if unread.is_empty() {
+        return Ok(None);
+    }
+    let count = unread.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let listed = unread
+        .iter()
+        .map(|row| format!("{} from {}: {}", row.id, row.from_handle, row.subject))
+        .collect::<Vec<_>>()
+        .join("\n");
+    notices::store(
+        tx,
+        now,
+        notices::Notice {
+            run: &dispatch.run_id,
+            reason: "unread_at_worker_done",
+            key: dispatch.id.to_string(),
+            dispatch: Some(&dispatch.id),
+            task: Some(&dispatch.task_id),
+            subject: format!("Unread mail at worker_done: {handle} ({count} {noun})"),
+            body: format!(
+                "Worker {handle} sent worker_done without reading this mail, and it will not act on it:\n{listed}"
+            ),
+            evidence: format!("dispatch:{}", dispatch.id),
+            recommendation: format!(
+                "Send what still matters as new work. Before you acknowledge the worker_done (that releases the pane): pod worker-start --terminal {handle} --spec \"<follow-up>\". After it: pod worker-restart --dispatch {}.",
+                dispatch.id
+            ),
+        },
+    )?;
+    let subjects = unread
+        .iter()
+        .map(|row| row.subject.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some(format!(
+        "{count} unread {noun} in your mailbox when worker_done settled the Dispatch: {subjects}. The coordinator was told; do not act on them."
+    )))
+}
+
+/// Whether a Dispatch still takes mail and reports.
+pub(crate) fn is_active(dispatch: &DispatchRow) -> bool {
+    matches!(dispatch.status.as_str(), "pending" | "dispatched")
+}
+
+fn settled_at(dispatch: &DispatchRow) -> String {
+    dispatch
+        .completed_at
+        .map_or_else(|| "an unknown time".to_owned(), |at| at.to_rfc3339())
+}
+
+/// Refuses mail for a Dispatch that has ended.
+pub(crate) fn dispatch_settled(dispatch: &DispatchRow) -> PodError {
+    let id = &dispatch.id;
+    let handle = dispatch.assignee_handle.as_deref().unwrap_or("no handle");
+    PodError::new(
+        ErrorCode::DispatchSettled,
+        format!(
+            "Dispatch {id} ({handle}) settled at {}; its worker will not act on new mail",
+            settled_at(dispatch)
+        ),
+        &[
+            &format!(
+                "If the worker's terminal is still live, run: pod worker-start --terminal {handle} --spec \"<follow-up>\""
+            ),
+            &format!(
+                "Otherwise run: pod worker-restart --dispatch {id}, or pod worker-start --spec \"<follow-up>\" --agent {} (use --task {} in place of --spec if that Task is ready again).",
+                dispatch.agent_kind.as_deref().unwrap_or("<kind>"),
+                dispatch.task_id
+            ),
+        ],
+    )
+}
+
+/// The refusal a finished worker gets for its own later messages.
+pub(crate) fn settled_sender(code: ErrorCode, dispatch: &DispatchRow) -> PodError {
+    PodError::new(
+        code,
+        format!(
+            "your Dispatch {} settled at {}; the coordinator must start a new dispatch to re-engage you",
+            dispatch.id,
+            settled_at(dispatch)
+        ),
+        &[
+            "Do not retry. Stop work and go idle. A lifecycle message is stored for the coordinator.",
+            &format!(
+                "The coordinator re-engages you with: pod worker-start --terminal {} --spec \"<follow-up>\"",
+                dispatch.assignee_handle.as_deref().unwrap_or("<handle>")
+            ),
+        ],
+    )
+}
+
+/// The ended Dispatch of a terminal that holds no live one.
+pub(crate) fn ended_dispatch(tx: &Tx<'_>, terminal: &str) -> Result<Option<DispatchRow>> {
+    Ok(dispatches::latest_for_terminal(tx, terminal)?.filter(|row| !is_active(row)))
+}
+
+/// A sender with no Run: a finished worker, or a terminal never bound.
+fn unbound_caller(tx: &Tx<'_>, terminal: &str) -> Result<PodError> {
+    Ok(match ended_dispatch(tx, terminal)? {
+        Some(ended) => settled_sender(ErrorCode::InvalidRecipient, &ended),
+        None => engine_runs::with_rebind_steps(tx, terminal, unbound_sender())?,
+    })
+}
+
+/// Refuses `dispatch:<id>` and worker handles that name only ended work.
+fn refuse_settled(tx: &Tx<'_>, run: &RunId, to: Option<&str>) -> Result<()> {
+    let Some(to) = to else {
+        return Ok(());
+    };
+    let dispatch = if let Some(id) = to.strip_prefix("dispatch:") {
+        id.parse::<DispatchId>()
+            .ok()
+            .map(|id| dispatches::get(tx, &id))
+            .transpose()?
+            .flatten()
+    } else if to.starts_with("run:")
+        || to.starts_with("task:")
+        || dispatches::dispatched_by_handle(tx, Some(run), to)?.is_some()
+    {
+        None
+    } else {
+        dispatches::list_by_run(tx, run)?
+            .into_iter()
+            .rev()
+            .find(|row| row.assignee_handle.as_deref() == Some(to))
+    };
+    match dispatch {
+        Some(dispatch) if !is_active(&dispatch) => Err(dispatch_settled(&dispatch)),
+        _ => Ok(()),
+    }
+}
+
 /// A `worker_done` whose Dispatch already settled on an earlier report that
 /// said something else: the worker did work it was never dispatched for.
 fn settled_dispatch_report(dispatch: &DispatchId, first: &messages::MessageRow) -> PodError {
@@ -955,7 +1258,7 @@ fn unbound_sender() -> PodError {
     invalid_recipient("this terminal is bound to no Run; address run:<id> or dispatch:<id>")
 }
 
-fn invalid_recipient(message: &str) -> PodError {
+pub(crate) fn invalid_recipient(message: &str) -> PodError {
     PodError::new(
         ErrorCode::InvalidRecipient,
         message,

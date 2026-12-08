@@ -706,7 +706,10 @@ fn spec_9_1_a_question_survives_the_loss_of_its_specialist() {
         .unwrap();
     assert_eq!(row.status, "pending");
     assert_eq!(row.dispatch_id, Some(asker.dispatch_id));
-    let answered = questions::reply(&env.engine, &question, "8080").unwrap();
+    let answered = questions::reply(&env.engine, &question, "8080")
+        .unwrap()
+        .question
+        .unwrap();
     assert_eq!(answered.status, "answered");
 }
 

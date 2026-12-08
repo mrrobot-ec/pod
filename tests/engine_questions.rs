@@ -105,7 +105,10 @@ fn first_reply_wins_either_id() {
         } else {
             run_copy
         };
-        let answered = questions::reply(&env.engine, &message, "answer").unwrap();
+        let answered = questions::reply(&env.engine, &message, "answer")
+            .unwrap()
+            .question
+            .unwrap();
         assert_eq!(answered.status, "answered");
         assert_eq!(answered.answer_body.as_deref(), Some("answer"));
     }

@@ -109,7 +109,11 @@ Observed against an isolated `herdr server` (own `HOME`,
    `pids` carries all of them for ancestry checks. When pod cannot walk the
    process chain (for example inside an agent sandbox) and the pane's process
    list does not show both processes, identity falls back to the terminal ID
-   alone, with a warning.
+   alone, with a warning. The foreground group leader read right after
+   `agent.start` can be a shell start-up job, so `worker-start` reads it again
+   once the agent has taken its brief, and a recorded process that later turns
+   out to have exited is replaced from the same pane (see
+   [errors](errors.md#notes)).
 7. **Item 7.** On a live 0.9.3 server, `pane_send_text(pane,
    "exit")` left `exit` unsubmitted at the shell prompt, `pane_read(pane, 5)`
    returned it, and only `pane_send_keys(pane, ["Enter"])` ran it (the pane

@@ -305,13 +305,17 @@ pub fn check(ctx: &Ctx, args: CheckArgs) -> Result<()> {
             )
         })?;
         let hash = runs::payload_hash(&json!({"terminal": handle}));
-        let (messages, replayed) = engine::receipts::with_receipt_replay(
+        let checked = engine::receipts::with_receipt_replay(
             &engine,
             request.as_ref(),
             "check",
             &hash,
             |tx| engine::deliveries::worker_check_in(tx, now, &caller.terminal_id, &handle),
-        )?;
+        );
+        if let Err(error) = &checked {
+            engine::deliveries::report_fenced_check(&engine, &caller.terminal_id, &handle, error);
+        }
+        let (messages, replayed) = checked?;
         let mut value = json!({"messages": messages, "count": messages.len()});
         if args.format {
             value["formatted"] = json!(format_messages(&messages));
@@ -558,7 +562,7 @@ pub fn reply(ctx: &Ctx, args: ReplyArgs) -> Result<()> {
             engine::questions::reply_in(tx, now, &caller.terminal_id, &message, &args.body)
         })?;
     engine.after_commit(
-        &reply.question.run_id,
+        &reply.answer.run_id,
         std::slice::from_ref(&reply.answer.mailbox),
     )?;
     super::emit_mutation(

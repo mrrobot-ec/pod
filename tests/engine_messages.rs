@@ -363,7 +363,7 @@ fn rejected_lifecycle_stored_as_high_status_and_exits_1() {
         .store
         .read(|tx| {
             Ok(tx.0.query_row(
-        "SELECT type, priority, rejected_reason FROM messages ORDER BY sequence DESC LIMIT 1", [],
+        "SELECT type, priority, rejected_reason FROM messages WHERE from_handle != 'pod' ORDER BY sequence DESC LIMIT 1", [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?)
         })

@@ -12,6 +12,7 @@ pub mod groups;
 pub mod lifecycle;
 pub mod limits;
 pub mod messages;
+pub(crate) mod notices;
 pub mod observe;
 pub mod placement;
 pub mod preamble;

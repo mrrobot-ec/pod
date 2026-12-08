@@ -50,7 +50,10 @@ pub fn create_with_budget(
 }
 
 /// Binds `caller` to `run` as coordinator, bumps `consumer_generation`, and
-/// fences every outstanding Delivery of an older generation.
+/// fences every outstanding Delivery of an older generation. The
+/// `coordinator_handle` stays: it is the name the workers' briefs give, and
+/// workers refused mail from a restarted coordinator under another one
+/// (2026-11-19).
 pub fn use_run(tx: &Tx<'_>, now: DateTime<Utc>, run: &RunId, caller: &Caller) -> Result<RunRow> {
     use_run_fencing(tx, now, run, caller).map(|(row, _)| row)
 }
@@ -67,10 +70,8 @@ pub fn use_run_fencing(
     };
     row.consumer_generation += 1;
     row.coordinator_terminal_id = caller.terminal_id.clone();
-    row.coordinator_handle = caller.terminal_id.clone();
     row.updated_at = now;
     runs::update_coordinator_terminal_id(tx, run, &caller.terminal_id)?;
-    runs::update_coordinator_handle(tx, run, &caller.terminal_id)?;
     runs::update_consumer_generation(tx, run, row.consumer_generation)?;
     runs::update_updated_at(tx, run, now)?;
     let fenced = deliveries::fence_below_generation(tx, run, row.consumer_generation)?;
@@ -131,6 +132,50 @@ pub fn bound_run(tx: &Tx<'_>, caller: &Caller) -> Result<Option<RunRow>> {
 
 pub fn get(tx: &Tx<'_>, run: &RunId) -> Result<Option<RunRow>> {
     runs::get(tx, run)
+}
+
+/// `error`, a "no Run is bound to this terminal" refusal, with next steps
+/// that rebind it: `run-use` with up to three Runs that have live Dispatches,
+/// the most recently active first. A live worker's terminal is not told to
+/// take over a Run.
+pub fn with_rebind_steps(tx: &Tx<'_>, terminal: &str, mut error: PodError) -> Result<PodError> {
+    if dispatches::active_for_terminal(tx, terminal)?.is_some() {
+        error.next_steps = vec![
+            "This is a worker's terminal; only the coordinator binds a Run. Report with the commands in your brief.".into(),
+        ];
+        return Ok(error);
+    }
+    let mut statement = tx.0.prepare(
+        "SELECT r.id, r.objective, COUNT(*),
+                MAX(r.updated_at, MAX(COALESCE(d.last_heartbeat_at, d.dispatched_at, d.created_at))) AS touched
+         FROM runs r JOIN dispatches d ON d.run_id = r.id AND d.status IN ('pending','dispatched')
+         GROUP BY r.id ORDER BY touched DESC LIMIT 3",
+    )?;
+    let mut steps = statement
+        .query_map([], |row| {
+            let id: String = row.get(0)?;
+            let objective: String = row.get(1)?;
+            let active: u32 = row.get(2)?;
+            let touched: String = row.get(3)?;
+            let start: String = objective
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(60)
+                .collect();
+            Ok(format!(
+                "To act for this Run here, run: pod run-use --id {id} (\"{start}\", {active} active, last update {touched})"
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if steps.is_empty() {
+        steps.push(
+            "To act for an existing Run here, find it with pod run-list, then run: pod run-use --id <id>. To begin new work, run: pod run-create --objective \"<goal>\"".into(),
+        );
+    }
+    error.next_steps = steps;
+    Ok(error)
 }
 
 fn append_event(

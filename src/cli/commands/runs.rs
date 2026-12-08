@@ -200,13 +200,12 @@ pub(crate) fn selected_run(engine: &Engine, explicit: Option<&str>) -> Result<Ru
         .caller
         .as_ref()
         .ok_or_else(|| PodError::usage("outside herdr there is no bound Run; pass --run <id>"))?;
-    engine.store.read(|tx| {
-        runs::bound_run(tx, caller)?
-            .map(|run| run.id)
-            .ok_or_else(|| {
-                PodError::usage(
-                    "no Run is bound to this terminal; use run-create, run-use, or --run",
-                )
-            })
+    engine.store.read(|tx| match runs::bound_run(tx, caller)? {
+        Some(run) => Ok(run.id),
+        None => Err(runs::with_rebind_steps(
+            tx,
+            &caller.terminal_id,
+            PodError::usage("no Run is bound to this terminal; use run-create, run-use, or --run"),
+        )?),
     })
 }

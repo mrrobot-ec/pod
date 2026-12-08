@@ -85,7 +85,7 @@ Never send an empty body, and never send an example value from this guide litera
 
 `worker_done` and `heartbeat` always go to the Run mailbox regardless of `--to`. Success means the message is durably stored, nothing more; a heartbeat is recorded on your Dispatch and never delivered to anyone, so do not expect a reply to it. A re-send of the same `worker_done` returns `settled` with `duplicate: true`, which is fine. One that conflicts with the recorded outcome, or reports different work against a Dispatch that already ended, returns `inactive_dispatch`. The second case means you were briefed outside pod (text typed into your pane rather than a `pod dispatch`): your report is stored for the coordinator anyway, so say so in your pane and wait for a dispatched brief rather than retrying.
 
-If a lifecycle message is rejected (for example `worker_identity_changed` or `caller_fenced`), the command exits 1, but the message is still stored for the coordinator, rewritten to type `status` with priority `high` and a `rejected_reason`, named in the error's `data.stored`, and the coordinator is nudged about it like any other mail. For identity or fencing failures, do not keep retrying: stop and idle. For closure or escalation field validation failures, correct the flags and resend; the rejected message did not settle your Dispatch.
+If a lifecycle message is rejected (for example `worker_identity_changed` or `caller_fenced`), the command exits 1, but the message is still stored for the coordinator, rewritten to type `status` with priority `high` and a `rejected_reason`, named in the error's `data.stored`, and the coordinator is nudged about it like any other mail. For identity or fencing failures, do not keep retrying: stop and idle; the coordinator also gets an `escalation` from `pod` naming what was refused. Once your Dispatch has settled, `send` and `ask` say when; only a new dispatch from the coordinator re-engages you. For closure or escalation field validation failures, correct the flags and resend; the rejected message did not settle your Dispatch.
 
 ## Asking the coordinator
 
@@ -121,7 +121,7 @@ If you are blocked on a missing fact or an ambiguity, do one of two things: ask 
 
 Take all of its output: never pipe it through `head` or `tail`. Bodies come whole. To look at part of your mailbox again, use `pod inbox --terminal <worker_handle> --limit <n>`, which marks nothing. `inbox` cuts long bodies and says so (`bodyTruncated`); `pod inbox --id <message_id>` prints one whole.
 
-If it returns `consumer_fenced`, your Dispatch is no longer yours: the coordinator stopped, abandoned, or replaced it. Stop work, do not send `worker_done`, and go idle.
+If it returns `consumer_fenced`, your Dispatch is no longer yours: the coordinator stopped, abandoned, or replaced it. Stop work, do not send `worker_done`, and go idle. pod tells the coordinator that you are idle without a dispatch.
 
 You may also see a line typed into your pane: ``You have N orchestration message(s). Run `pod check --terminal <worker_handle>`. Your brief: <path>.`` That is only a nudge. Run the `pod check` command it names, as above. pod types it by pasting the text, confirming it is on screen, and only then pressing Enter, and it repeats under a bounded policy of at most five attempts, each after the first at least 60 seconds apart. A nudge never carries the message itself, so it can repeat; the message stays stored until you read it.
 

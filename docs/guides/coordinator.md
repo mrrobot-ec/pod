@@ -23,7 +23,7 @@ Delegate first, then work. Before you write code or research anything yourself, 
 
 Run each step with `--json`. Exit 0 means success; exit 1 means the operation was refused or failed (read `error.data.nextSteps` on stderr); exit 2 is a usage error.
 
-1. **Bind a Run.** New work: `pod run-create --objective "<text>"`. After a context reset or crash: `pod run-use --id <run_id>`. Unacknowledged mail replays.
+1. **Bind a Run.** New work: `pod run-create --objective "<text>"`. After a context reset or crash, or when you continue in a new terminal: `pod run-use --id <run_id>`. Unacknowledged mail replays, and your handle stays the one your workers' briefs name. Without a bound Run, pod's error lists the Runs with live workers.
 2. **Define Tasks** (optional; `worker-start --spec` creates one for you):
 
    ```sh
@@ -52,9 +52,10 @@ Run each step with `--json`. Exit 0 means success; exit 1 means the operation wa
 
    `--types` decides only when to wake; the Delivery is always the whole batch (up to 50 messages, oldest first). The wait also ends when a worker newly requires action: the result then has `wokeOn: attention` and an `attention` list of `{dispatchId, categories, nextAction}`. Run each `nextAction` (usually `worker-read`, to see the prompt the agent is stuck at) and deal with it before waiting again; a worker stuck at a prompt never sends `worker_done`. A timeout or empty result is a checkpoint, not a failure: look at `pod worker-list` and wait again. Only one `check --wait` per Run may exist; a second returns `waiter_exists`. Worker `ask` and `ask --resume` waits are independent and do not occupy that slot. A worker that blocks on a prompt is also mail: pod stores an `escalation` from `pod` (payload `source: "pod"`, evidence `pane:<id>`, the last screen lines in the body), so a wait on `escalation` returns with `count: 1`. A wait loop must stop on `count > 0` or `wokeOn: attention`, never only on `count`.
 5. **Handle each message in the batch**, then acknowledge: `pod check --ack <delivery_id>`. An unacknowledged batch replays. Never ack a batch you have not handled.
-   - `question`: `pod reply --id <message_id> --body "<answer>"`. `pod inbox --questions` lists every question still unanswered, with whole bodies; look there when a worker shows BLOCKED.
+   - `question`: `pod reply --id <message_id> --body "<answer>"`. `pod inbox --questions` lists every question still unanswered, with whole bodies; look there when a worker shows BLOCKED. `reply` also answers any other message a live worker sent, such as a decision request sent as a `status`.
    - `escalation`: read its `evidence` and `recommendation`, then decide (see Routing a blocked worker). Give guidance with `pod send --to dispatch:<id> --subject ... --body ...`; an escalation alone is not proof authorizing stop.
-   - `worker_done`: read the closure reason and target, then verify the claim yourself (see completion accounting).
+   - `worker_done`: read the closure reason and target, then verify the claim yourself (see completion accounting). A finished worker takes no more mail (`dispatch_settled`): a follow-up is new work.
+   - An `escalation` from `pod` can also be: `Refused report from <handle>` (the worker was told to stop; read it, then `worker-stop` and restart if unfinished), `Unread mail at worker_done: <handle>` (resend what still matters as new work), or `Worker idle without a dispatch: <handle>` (`worker-start --terminal <handle> --spec ...` if it should be working).
    - A routed `question` (a worker used `ask --to dispatch:<id>`): you hold a copy in the same thread. You may answer first; the first `reply` wins and a later one gets `question_answered`. Otherwise just acknowledge the batch.
 6. **Observe.** `pod worker-list` shows each worker's `projection.liveness`, `projection.activity`, `projection.presence`, `projection.needsInput`, `projection.attention`, and `projection.nextAction`. `pod worker-read --dispatch <id>` shows the transcript or screen.
 7. **Account for the worker** after an accepted `worker_done` (next section).

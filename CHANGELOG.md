@@ -10,12 +10,25 @@ All notable changes to this project are documented in this file. The format is b
 - `inbox` cut bodies to 200 characters without saying so. A cut row now carries `bodyTruncated` and `bodyChars`, and without `--json` ends with the command that prints the rest.
 - `worker-read --source screen` was refused, which left a caller that parses stdout with nothing. `screen` now means `terminal`.
 - A worker's `check` marked messages read even when its output could not be written (a closed pipe). They now stay unread.
+- Workers whose recorded agent pid had exited (a shell start-up job herdr reported right after `agent.start`) had every heartbeat and `worker_done` refused with `worker_identity_changed`. pod now re-anchors such a worker to the agent process in its own pane, still refusing another live process or another agent session, and `worker-start` reads the pid again once the agent has taken its brief.
+- An identity or fencing refusal reaches the coordinator as an `escalation` from `pod` (`Refused report from <handle>: <code>`), at most one per Dispatch and code per hour. Before, it was only a `status` that looked like the worker's last heartbeat.
+- `run-use` no longer replaces `coordinator_handle` with the new terminal ID, so a restarted coordinator's messages carry the handle the workers' briefs name.
+- Every "no Run is bound to this terminal" error names `pod run-use --id <run_id>` with up to three Runs that have live workers.
+- An answer `ask` returned is marked read, so it does not count as unread mail.
+- An ended worker is no longer nudged about its mailbox.
+
+### Changed
+
+- `send` to a Dispatch that has ended (by `dispatch:<id>` or handle) is refused with the new code `dispatch_settled` instead of storing mail nobody reads. A finished worker's own `send` and `ask` say when its Dispatch settled.
+- `reply` works for any message a live worker sent, not only for questions. Its receipt's `question` is null then.
 
 ### Added
 
 - `inbox --id <message_id>` prints one message whole.
 - `inbox --questions` lists the Run's unanswered questions.
 - `board --split right|down` opens the board in a split of your pane instead of a new tab.
+- `worker_done` with unread mail stores an `Unread mail at worker_done` escalation and warns the worker.
+- A fenced `check --terminal` from a pane pod launched stores a `Worker idle without a dispatch` escalation, at most one per terminal per hour.
 
 ## [0.2.11] - 2026-10-28
 

@@ -2,12 +2,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, notices};
 use crate::error::{ErrorCode, PodError, Result};
 use crate::ids::{DeliveryId, MessageId, RunId};
 use crate::store::Tx;
 use crate::store::rows::deliveries::{self, DeliveryRow};
-use crate::store::rows::{dispatches, events, messages, runs};
+use crate::store::rows::{dispatches, events, messages, runs, workers};
 
 pub use crate::store::rows::messages::MessageRow;
 
@@ -152,9 +152,13 @@ pub fn worker_check(engine: &Engine, terminal: &str) -> Result<Vec<MessageRow>> 
         )
     })?;
     let now = engine.clock.now();
-    let rows = engine
+    let checked = engine
         .store
-        .tx(|tx| worker_check_in(tx, now, &caller.terminal_id, terminal))?;
+        .tx(|tx| worker_check_in(tx, now, &caller.terminal_id, terminal));
+    if let Err(error) = &checked {
+        report_fenced_check(engine, &caller.terminal_id, terminal, error);
+    }
+    let rows = checked?;
     if let Some(row) = rows.first() {
         engine.after_commit(&row.run_id, &[])?;
     }
@@ -196,6 +200,60 @@ pub fn put_back_in(tx: &Tx<'_>, taken: &[MessageRow]) -> Result<()> {
         messages::mark_unread(tx, &row.id, row.delivered_at)?;
     }
     Ok(())
+}
+
+/// A worker whose `check` is fenced stops and goes idle, as told, and nobody
+/// hears of it (a brief typed by hand after a failed dispatch, 2026-10-28).
+/// When pod launched the pane for a Dispatch that has ended, the coordinator
+/// gets one escalation per terminal per hour. A Dispatch still `pending` is a
+/// worker being started. Best effort: the refusal stands either way.
+pub fn report_fenced_check(engine: &Engine, terminal: &str, handle: &str, error: &PodError) {
+    if error.code != ErrorCode::ConsumerFenced {
+        return;
+    }
+    let now = engine.clock.now();
+    let stored = engine.store.tx(|tx| {
+        let Some(ended) = crate::engine::messages::ended_dispatch(tx, terminal)?
+            .filter(|row| row.assignee_handle.as_deref() == Some(handle))
+        else {
+            return Ok(None);
+        };
+        if !workers::get(tx, &ended.id)?.is_some_and(|worker| worker.owns_pane) {
+            return Ok(None);
+        }
+        let why = ended
+            .last_failure
+            .as_deref()
+            .or(ended.termination_reason.as_deref())
+            .unwrap_or("no reason recorded");
+        let notice = notices::Notice {
+            run: &ended.run_id,
+            reason: "idle_without_dispatch",
+            key: terminal.to_owned(),
+            dispatch: Some(&ended.id),
+            task: Some(&ended.task_id),
+            subject: format!("Worker idle without a dispatch: {handle}"),
+            body: format!(
+                "Worker {handle} ran pod check and was fenced, so it will stop and go idle. Its last Dispatch {} is {}: {why}.",
+                ended.id, ended.status
+            ),
+            evidence: format!("dispatch:{}", ended.id),
+            recommendation: format!(
+                "If it should be working, run: pod worker-start --terminal {handle} --spec \"<the task>\"."
+            ),
+        };
+        Ok(notices::store_hourly(tx, now, notice)?.map(|_| ended.run_id.clone()))
+    });
+    let announced = stored.and_then(|run| match run {
+        Some(run) => engine.after_commit(&run, &[format!("run:{run}")]),
+        None => Ok(()),
+    });
+    if let Err(error) = announced {
+        eprintln!(
+            "pod: fenced check of {handle} not reported: {}",
+            error.message
+        );
+    }
 }
 
 /// The Run a `run:<id>` or `dispatch:<id>` mailbox belongs to. An unknown Run

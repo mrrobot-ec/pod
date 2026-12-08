@@ -30,7 +30,7 @@ Every code in [errors.md](errors.md), with the commands on these pages that can 
 | `task_not_startable` | `worker-start` |
 | `nested_worker_depth_exceeded` | `worker-start` |
 | `worker_identity_changed` | `send` (lifecycle types) |
-| `caller_fenced` | `send` (lifecycle types) |
+| `caller_fenced` | `send` (lifecycle types), `ask` |
 | `not_in_herdr` | every mutating command that needs a caller identity |
 | `remote_unsupported` | `worker-start --on` |
 | `consumer_fenced` | `check --terminal` |
@@ -50,7 +50,8 @@ Every code in [errors.md](errors.md), with the commands on these pages that can 
 | `unknown_agent` | `worker-start --agent` |
 | `launch_mapping_unsupported` | `worker-start --model`/`--effort`/`--fast`/`--yolo` |
 | `caller_mismatch` | `send`, `ask` (with `--from`) |
-| `invalid_recipient` | `send --to` |
+| `invalid_recipient` | `send --to`, `reply` |
+| `dispatch_settled` | `send --to`, `reply` |
 | `question_closed` | `reply` |
 | `task_guard_refused` | `task-update`, `gate-create` |
 | `reset_requires_force` | `reset` |
@@ -165,7 +166,7 @@ Errors: `not_in_herdr`, `store_access_denied`. Exit 0.
 
 ### `pod run-use --id <run_id>`
 
-Binds the calling terminal to an existing Run as its coordinator and bumps `runs.consumer_generation`. Any outstanding Delivery from an older generation becomes `fenced` and its mail is offered again. Use after a context reset.
+Binds the calling terminal to an existing Run as its coordinator and bumps `runs.consumer_generation`. Any outstanding Delivery from an older generation becomes `fenced` and its mail is offered again. Use after a context reset, or when the coordinator continues in a new terminal. `coordinator_handle` does not change: messages from the rebound terminal carry the handle the workers' briefs name. A command that finds no bound Run lists this command in `nextSteps`, with up to three Runs that have live workers (ID, start of the objective, last update).
 
 ```json
 {"run": {"id": "run_7f3a2c", "consumer_generation": 2}, "fencedDeliveries": 1}

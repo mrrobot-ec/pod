@@ -229,6 +229,15 @@ fn attempt(
     if unread.is_empty() {
         return Ok(None);
     }
+    // A settled worker's `check` is fenced, so there is nothing to nudge it
+    // about; mail left there was reported at its `worker_done`.
+    if let Some(id) = mailbox.strip_prefix("dispatch:") {
+        let id = DispatchId::from_str(id)?;
+        let row = engine.store.read(|tx| dispatches::get(tx, &id))?;
+        if row.is_some_and(|row| !crate::engine::messages::is_active(&row)) {
+            return Ok(None);
+        }
+    }
 
     let path = engine
         .paths

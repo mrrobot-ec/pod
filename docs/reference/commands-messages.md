@@ -9,7 +9,7 @@ Stores a message. Success means the message is durably stored, nothing more. An 
 | Flag | Meaning |
 |---|---|
 | `--subject <s>` | Required. |
-| `--to <recipient>` | `run:<id>`, `dispatch:<id>`, a handle, or a group (`@all`, `@idle`, `@<agent kind>`, `@worktree:<path>`). `task:` recipients are rejected. A sender bound to no Run must use `run:<id>` or `dispatch:<id>`. |
+| `--to <recipient>` | `run:<id>`, `dispatch:<id>`, a handle, or a group (`@all`, `@idle`, `@<agent kind>`, `@worktree:<path>`). `task:` recipients are rejected. A sender bound to no Run must use `run:<id>` or `dispatch:<id>`. A `dispatch:<id>` or handle whose Dispatch has ended is refused with `dispatch_settled`. |
 | `--body <text>` | Message body. |
 | `--type <t>` | `worker_done`, `heartbeat`, `escalation`, `decision_gate`, `status`, `merge_ready`, `handoff`, `dispatch`. The `question` type is created by `ask`, not by `send`. |
 | `--priority <p>` | `normal`, `high`, or `urgent`. Adds a `[HIGH]` or `[URGENT]` tag; never reorders or interrupts. |
@@ -34,6 +34,8 @@ Behaviour by type:
 - `escalation`, `decision_gate`: must come from the Dispatch's owner; the dispatch ID is stamped into the payload. No automatic state change. pod itself may author an `escalation` (`from_handle: pod`, payload `source: "pod"`) for a worker blocked on a prompt; see `check --wait` below. An `escalation` stores its `--evidence` and `--recommendation` in the message's `evidence` and `recommendation` columns; both are available to the coordinator. They are stored in those columns, not in `payload`. `--evidence` and `--recommendation` are accepted on any `--type` and required only for `escalation`.
 - `status`, `merge_ready`, `handoff`, `dispatch`: labels only.
 - Lifecycle types cannot target groups. A group resolves to the live Dispatches of the sender's Run, excluding the coordinator, one row per recipient with a shared generated thread ID. Zero recipients is `invalid_recipient`, as are a lifecycle type sent to a group and a `task:` recipient.
+
+Mail still unread in the Dispatch mailbox when `worker_done` settles it will never be acted on. pod stores one `escalation` from `pod` (subject `Unread mail at worker_done: <handle> (<n> messages)`, listing the messages), adds a `warnings` entry to the worker's receipt, and nudges no ended worker.
 
 After commit, pod may nudge the recipient in the sender's process. Durable storage does not depend on nudge success. See the next section.
 
@@ -86,13 +88,13 @@ A repeated `worker_done` with the same outcome, subject, and body is a re-send: 
 {"message": null, "duplicate": true, "settled": {"taskStatus": "completed", "dispatchStatus": "completed", "failureCount": 0, "promoted": []}}
 ```
 
-A rejected lifecycle message is stored anyway in the Run mailbox, rewritten to type `status`, priority `high`, with `rejected_reason` set to the error code, and delivered to the coordinator; the command prints the error envelope and exits 1. Replaying it with the same `--retry-request` returns the same error without storing a second row.
+A rejected lifecycle message is stored anyway in the Run mailbox, rewritten to type `status`, priority `high`, with `rejected_reason` set to the error code, and delivered to the coordinator; the command prints the error envelope and exits 1. Replaying it with the same `--retry-request` returns the same error without storing a second row. An identity or fencing refusal (`worker_identity_changed`, `caller_fenced`, `inactive_dispatch`) also stores one `escalation` from `pod`, subject `Refused report from <handle>: <code>`, at most one per Dispatch and code per hour.
 
 ```json
-{"error": {"code": "caller_fenced", "message": "the Dispatch is no longer active", "data": {"nextSteps": ["Do not retry. The message was stored for the coordinator; stop work and go idle."], "stored": {"messageId": "msg_7d749eb544a3", "mailbox": "run:run_6960dfa3a7d7"}}}}
+{"error": {"code": "caller_fenced", "message": "your Dispatch ctx_9d41e7 settled at 2026-10-05T14:11:02+00:00; the coordinator must start a new dispatch to re-engage you", "data": {"nextSteps": ["Do not retry. The message was stored for the coordinator; stop work and go idle."], "stored": {"messageId": "msg_7d749eb544a3", "mailbox": "run:run_6960dfa3a7d7"}}}}
 ```
 
-Errors: `worker_identity_changed`, `caller_fenced`, `inactive_dispatch` (a conflicting repeat of `worker_done`), `closure_reason_required`, `closure_target_required`, `escalation_evidence_required`, `not_in_herdr`, `store_access_denied`. `caller_mismatch` when `--from` does not match the resolved caller, `invalid_recipient` for a refused `--to` (both exit 1). Using `--payload` with a typed flag, or `--outcome`, `--reason`, or `--reason-target` with another type, is a usage error (exit 2). Exit 0 on success.
+Errors: `worker_identity_changed`, `caller_fenced`, `inactive_dispatch` (a conflicting repeat of `worker_done`), `closure_reason_required`, `closure_target_required`, `escalation_evidence_required`, `not_in_herdr`, `store_access_denied`. `caller_mismatch` when `--from` does not match the resolved caller, `invalid_recipient` for a refused `--to`, `dispatch_settled` for an ended recipient (all exit 1). Using `--payload` with a typed flag, or `--outcome`, `--reason`, or `--reason-target` with another type, is a usage error (exit 2). Exit 0 on success.
 
 ## `pod check`
 
@@ -139,6 +141,8 @@ When the Dispatch is no longer the worker's:
 ```
 
 `--wait` is the coordinator's wait on the Run mailbox. A worker (or `--terminal`) cannot use it, because its mailbox is read with `check --terminal` and it waits for answers with `ask`; that is a usage error (exit 2). On a timeout, `timedOut` is true and any waiting non-matching batch is still returned. On `wokeOn: attention` the batch is returned the same way (possibly empty) and `attention` names the workers to look at; act on their `nextAction`, then wait again.
+
+A `consumer_fenced` worker stops and goes idle. When pod launched its pane for a Dispatch that has ended, pod also stores one `escalation` from `pod` (subject `Worker idle without a dispatch: <handle>`, with the reason and the `worker-start --terminal` command), at most one per terminal per hour.
 
 Errors: `waiter_exists` (a second `--wait` on the Run), `consumer_fenced`, `not_in_herdr`, `store_access_denied`. A coordinator Delivery fenced by `run-use` is replaced by a new one, not an error. Exit 1 on errors.
 
@@ -189,7 +193,7 @@ Errors: `recipient_not_live`, `not_in_herdr`, `store_access_denied`. Usage error
 
 ## `pod reply --id <message_id> --body <text>`
 
-Answers a pending question and wakes the asker. For a routed question the first `reply` wins. A reply to either copy (the specialist's or the coordinator's) answers the one question, resolved by the shared thread.
+Answers a message. For a pending question it records the answer and wakes the asker. For a routed question the first `reply` wins. A reply to either copy (the specialist's or the coordinator's) answers the one question, resolved by the shared thread.
 
 The `reply` receipt is the stored answer message (a `status` row in the asker's Dispatch mailbox, in the question's thread) and the answered question row:
 
@@ -198,7 +202,9 @@ The `reply` receipt is the stored answer message (a `status` row in the asker's 
  "question": {"message_id": "msg_31ac40", "status": "answered", "answer_message_id": "msg_31ac41", "answer_body": "v2"}}
 ```
 
-Errors: `question_answered` (the question is already `answered`, for example a later reply to a routed question), `not_in_herdr`, `store_access_denied`. Replying to a `closed` question is `question_closed` (exit 1). Exit 0 on success.
+A reply to any other message a worker sent (a decision request sent as a `status`, say) goes to the Dispatch that sent it as a `status` with subject `Re: <subject>`, threaded on the original; the receipt's `question` is null. If that Dispatch has ended the reply is refused with `dispatch_settled`. A message no worker sent (from `pod` or the coordinator) is `invalid_recipient`.
+
+Errors: `question_answered` (the question is already `answered`, for example a later reply to a routed question), `dispatch_settled`, `invalid_recipient`, `not_in_herdr`, `store_access_denied`. Replying to a `closed` question is `question_closed` (exit 1). Exit 0 on success.
 
 ## `pod inbox [--limit <n>] [--terminal <handle>] [--full] [--run <id>] [--id <message_id>] [--questions]`
 

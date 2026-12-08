@@ -691,6 +691,14 @@ fn start_stages(
     if let InputOutcome::Failed(detail) | InputOutcome::Skipped(detail) = &outcome {
         return Err(inject_failure(detail, true));
     }
+    // The pid read right after `agent.start` can be a shell start-up job that
+    // exits at once; the agent has taken its brief now, so read it again.
+    if let Ok(Some(agent)) = engine.herdr.agent_get(ctx.handle) {
+        engine
+            .store
+            .tx(|tx| dispatches::update_assignee_pid(tx, dispatch, Some(agent.pid)))
+            .at("record", true)?;
+    }
     record_dispatched(engine, &ctx.run.id, &ctx.task.id, dispatch, ctx.handle)
         .at("record", true)?;
     Ok(outcome)
@@ -2038,13 +2046,16 @@ pub fn gc(
         Some(run) => run.clone(),
         None => {
             let caller = require_caller(engine)?;
-            engine
-                .store
-                .read(|tx| runs::bound_to_terminal(tx, &caller.terminal_id))?
-                .map(|run| run.id)
-                .ok_or_else(|| {
-                    PodError::usage("no Run is bound to this terminal; pass --run <id>")
-                })?
+            engine.store.read(
+                |tx| match runs::bound_to_terminal(tx, &caller.terminal_id)? {
+                    Some(run) => Ok(run.id),
+                    None => Err(crate::engine::runs::with_rebind_steps(
+                        tx,
+                        &caller.terminal_id,
+                        PodError::usage("no Run is bound to this terminal; pass --run <id>"),
+                    )?),
+                },
+            )?
         }
     };
     let candidates = engine.store.read(|tx| {
@@ -2728,10 +2739,16 @@ fn selected_run(engine: &Engine, explicit: Option<&RunId>) -> Result<runs::RunRo
             .ok_or_else(|| PodError::usage(format!("Run {run} was not found")));
     }
     let caller = require_caller(engine)?;
-    engine
-        .store
-        .read(|tx| runs::bound_to_terminal(tx, &caller.terminal_id))?
-        .ok_or_else(|| PodError::usage("no Run is bound to this terminal"))
+    engine.store.read(
+        |tx| match runs::bound_to_terminal(tx, &caller.terminal_id)? {
+            Some(run) => Ok(run),
+            None => Err(crate::engine::runs::with_rebind_steps(
+                tx,
+                &caller.terminal_id,
+                PodError::usage("no Run is bound to this terminal"),
+            )?),
+        },
+    )
 }
 
 /// The caller's own depth: a terminal that has held a Dispatch is a worker at

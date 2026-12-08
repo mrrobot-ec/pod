@@ -3159,3 +3159,20 @@ fn worker_gc_include_retained_releases_retained_workers() {
         "released"
     );
 }
+
+/// The pid read right after `agent.start` can belong to a shell start-up job
+/// that exits at once (POD-ISSUES 8/X1), so it is read again once the agent
+/// has taken its brief.
+#[test]
+fn the_recorded_pid_is_read_again_after_the_brief() {
+    let (env, run, task) = seeded();
+    env.herdr.report_agent_start_pid(999_999);
+    let receipt = lifecycle::worker_start(&env.engine, input(task, run)).unwrap();
+    let attempt = env
+        .engine
+        .store
+        .read(|tx| dispatches::get(tx, &receipt.dispatch_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.assignee_pid, Some(1));
+}

@@ -193,6 +193,14 @@ pub fn ask_wait(engine: &Engine, message: &MessageId, timeout_ms: u64) -> Result
             .ok_or_else(|| PodError::usage(format!("unknown question {message}")))?;
         match question.status.as_str() {
             "answered" => {
+                // The asker has the answer now: its copy in the Dispatch
+                // mailbox is not mail left unread at `worker_done`.
+                if let (Some(_), Some(answer)) =
+                    (&question.dispatch_id, &question.answer_message_id)
+                {
+                    let now = engine.clock.now();
+                    engine.store.tx(|tx| messages::mark_read(tx, answer, now))?;
+                }
                 return Ok(AskOutcome::Answered(
                     question.answer_body.unwrap_or_default(),
                 ));

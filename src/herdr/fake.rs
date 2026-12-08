@@ -39,6 +39,9 @@ struct State {
     agent_start_failures: VecDeque<String>,
     agent_start_kind: Option<String>,
     shell_busy_reads: BTreeMap<String, u32>,
+    /// Scripted `pane_process_info` answers; `Err` is herdr's failure message.
+    process_info: BTreeMap<String, std::result::Result<ProcessInfo, String>>,
+    agent_start_pid: Option<u32>,
     tab_panes: BTreeMap<String, u32>,
     metadata_error: Option<String>,
     agent_start_session: Option<(Option<String>, Option<std::path::PathBuf>)>,
@@ -82,6 +85,8 @@ impl FakeHerdr {
                 agent_start_failures: VecDeque::new(),
                 agent_start_kind: None,
                 shell_busy_reads: BTreeMap::new(),
+                process_info: BTreeMap::new(),
+                agent_start_pid: None,
                 tab_panes: BTreeMap::new(),
                 metadata_error: None,
                 agent_start_session: None,
@@ -293,6 +298,33 @@ impl FakeHerdr {
             .expect("fake herdr mutex poisoned")
             .shell_busy_reads
             .insert(pane_id.to_owned(), reads);
+    }
+
+    /// What `pane_process_info` reports for `pane_id` from now on.
+    pub fn set_pane_processes(&self, pane_id: &str, info: ProcessInfo) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .process_info
+            .insert(pane_id.to_owned(), Ok(info));
+    }
+
+    /// Every `pane_process_info` for `pane_id` fails with `message`.
+    pub fn fail_pane_process_info(&self, pane_id: &str, message: &str) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .process_info
+            .insert(pane_id.to_owned(), Err(message.to_owned()));
+    }
+
+    /// The pid later `agent_start` calls return, a foreground process that is
+    /// gone by the time `agent_get` looks again (a shell start-up job).
+    pub fn report_agent_start_pid(&self, pid: u32) {
+        self.state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .agent_start_pid = Some(pid);
     }
 
     /// A person splits another pane into `tab_id` (herdr gives pod no event
@@ -571,6 +603,22 @@ impl Herdr for FakeHerdr {
 
     fn pane_process_info(&self, pane_id: &str) -> Result<ProcessInfo> {
         self.record(format!("pane_process_info:{pane_id}"));
+        let scripted = self
+            .state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .process_info
+            .get(pane_id)
+            .cloned();
+        if let Some(scripted) = scripted {
+            return scripted.map_err(|message| {
+                PodError::new(
+                    ErrorCode::HerdrError,
+                    message,
+                    &["Inspect the scripted fake herdr failure."],
+                )
+            });
+        }
         let busy = {
             let mut state = self.state.lock().expect("fake herdr mutex poisoned");
             let key = if state.shell_busy_reads.contains_key(pane_id) {
@@ -996,8 +1044,14 @@ impl Herdr for FakeHerdr {
             observed_at: Utc::now(),
         };
         self.set_agent(name, info.clone());
+        let start_pid = self
+            .state
+            .lock()
+            .expect("fake herdr mutex poisoned")
+            .agent_start_pid;
         Ok(AgentInfo {
             kind: detected.unwrap_or(info.kind.clone()),
+            pid: start_pid.unwrap_or(info.pid),
             ..info
         })
     }
