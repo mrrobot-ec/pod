@@ -2,7 +2,7 @@ use rusqlite::Transaction;
 
 use crate::error::Result;
 
-pub const LATEST_VERSION: u32 = 3;
+pub const LATEST_VERSION: u32 = 4;
 
 pub fn migrate(transaction: &Transaction<'_>, current: u32) -> Result<()> {
     if current < 1 {
@@ -16,6 +16,10 @@ pub fn migrate(transaction: &Transaction<'_>, current: u32) -> Result<()> {
     if current < 3 {
         transaction.execute_batch(MIGRATION_3)?;
         transaction.pragma_update(None, "user_version", 3)?;
+    }
+    if current < 4 {
+        transaction.execute_batch(MIGRATION_4)?;
+        transaction.pragma_update(None, "user_version", 4)?;
     }
     Ok(())
 }
@@ -232,3 +236,48 @@ ALTER TABLE workers ADD COLUMN user_owned_reason TEXT;
 "#;
 
 const MIGRATION_3: &str = "ALTER TABLE runs ADD COLUMN budget_usd REAL;";
+
+/// Indexes for the queries every command runs, so their cost does not grow
+/// with the months of rows a store keeps. A fresh store runs every migration,
+/// so this is also its schema. SQLite uses an expression or partial index only
+/// when a query repeats the expression or the `WHERE` term as written here.
+/// `tests/store_indexes.rs` checks the plan of each query.
+const MIGRATION_4: &str = r#"
+CREATE INDEX IF NOT EXISTS observations_by_dispatch_observed
+    ON observations(dispatch_id, observed_at);
+CREATE INDEX IF NOT EXISTS observations_input_by_dispatch
+    ON observations(dispatch_id, observed_at)
+    WHERE (reason LIKE 'user_typing:%' OR reason = 'input_bare');
+CREATE INDEX IF NOT EXISTS events_by_consumed_mailbox
+    ON events(type, json_extract(detail, '$.mailbox'), at);
+CREATE INDEX IF NOT EXISTS events_by_task_at ON events(task_id, at);
+CREATE INDEX IF NOT EXISTS messages_unread_by_mailbox
+    ON messages(mailbox, sequence) WHERE read = 0;
+CREATE INDEX IF NOT EXISTS messages_unread_by_run
+    ON messages(run_id, mailbox) WHERE read = 0;
+CREATE INDEX IF NOT EXISTS messages_by_run_type ON messages(run_id, type, sequence);
+CREATE INDEX IF NOT EXISTS messages_by_run_sender
+    ON messages(run_id, from_handle, created_at);
+CREATE INDEX IF NOT EXISTS messages_escalations_by_dispatch
+    ON messages(mailbox, json_extract(payload, '$.dispatch_id'), sequence)
+    WHERE type = 'escalation';
+CREATE INDEX IF NOT EXISTS messages_worker_done_by_dispatch
+    ON messages(json_extract(payload, '$.dispatch_id'), sequence)
+    WHERE type = 'worker_done' AND rejected_reason IS NULL;
+CREATE INDEX IF NOT EXISTS messages_by_thread
+    ON messages(thread_id) WHERE thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS questions_by_dispatch_status ON questions(dispatch_id, status);
+CREATE INDEX IF NOT EXISTS questions_by_run_status ON questions(run_id, status);
+CREATE INDEX IF NOT EXISTS wake_attempts_by_mailbox_created
+    ON wake_attempts(mailbox, created_at);
+CREATE INDEX IF NOT EXISTS deliveries_outstanding_by_run
+    ON deliveries(run_id) WHERE status = 'outstanding';
+CREATE INDEX IF NOT EXISTS dispatches_by_status_run ON dispatches(status, run_id);
+CREATE INDEX IF NOT EXISTS dispatches_by_task_created ON dispatches(task_id, created_at);
+CREATE INDEX IF NOT EXISTS dispatches_by_terminal_created
+    ON dispatches(assignee_terminal_id, created_at);
+CREATE INDEX IF NOT EXISTS dispatches_by_handle
+    ON dispatches(assignee_handle, status, created_at);
+CREATE INDEX IF NOT EXISTS workers_by_pane ON workers(pane_id);
+CREATE INDEX IF NOT EXISTS workers_by_workspace ON workers(workspace_id);
+"#;

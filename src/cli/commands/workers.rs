@@ -345,9 +345,11 @@ pub mod read {
             match value {
                 None | Some("auto") => Ok(Self::Auto),
                 Some("transcript") => Ok(Self::Transcript),
-                Some("terminal") => Ok(Self::Terminal),
+                // Terminal rows carry the role `screen`, and callers name
+                // the source after them.
+                Some("terminal" | "screen") => Ok(Self::Terminal),
                 Some(other) => Err(PodError::usage(format!(
-                    "--source must be auto, transcript, or terminal, not {other}"
+                    "--source must be auto, transcript, or terminal (or screen, the same), not {other}"
                 ))),
             }
         }
@@ -406,9 +408,13 @@ pub mod read {
                     return read_transcript(found, cursor, limit, warnings);
                 }
                 Err(reason) if source == Source::Transcript => {
-                    return Err(PodError::usage(format!(
-                        "no readable transcript for {dispatch} ({reason}); use --source terminal"
-                    )));
+                    let screen =
+                        format!("Run `pod worker-read --dispatch {dispatch} --source terminal`.");
+                    return Err(PodError::new(
+                        ErrorCode::Usage,
+                        format!("no readable transcript for {dispatch} ({reason})"),
+                        &[&screen],
+                    ));
                 }
                 Err(reason) => fallback = Some(reason),
             }

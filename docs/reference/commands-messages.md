@@ -142,6 +142,8 @@ When the Dispatch is no longer the worker's:
 
 Errors: `waiter_exists` (a second `--wait` on the Run), `consumer_fenced`, `not_in_herdr`, `store_access_denied`. A coordinator Delivery fenced by `run-use` is replaced by a new one, not an error. Exit 1 on errors.
 
+**Never cut the output of a consuming `check`** (`pod check --terminal <handle> | head`). The worker form marks messages read by returning them. When stdout cannot be written, pod leaves them unread and exits 2. pod cannot tell when a short result fit in the pipe and the reader then dropped part of it. To read part of a mailbox, use `pod inbox --limit <n>` (with `--terminal <handle>` for a worker's), which marks nothing.
+
 ## `pod ask`
 
 Stores a `question` message and blocks until it is answered.
@@ -198,9 +200,20 @@ The `reply` receipt is the stored answer message (a `status` row in the asker's 
 
 Errors: `question_answered` (the question is already `answered`, for example a later reply to a routed question), `not_in_herdr`, `store_access_denied`. Replying to a `closed` question is `question_closed` (exit 1). Exit 0 on success.
 
-## `pod inbox [--limit <n>] [--terminal <handle>] [--full] [--run <id>]`
+## `pod inbox [--limit <n>] [--terminal <handle>] [--full] [--run <id>] [--id <message_id>] [--questions]`
 
 Lists messages in the Run mailbox (or, with `--terminal`, the Dispatch mailbox of that worker), newest first. Read-only: it never consumes messages, creates a Delivery, or changes `read`. `--limit` defaults to 100, the same cap as `check --all`. Rows are full message rows, as `check` returns them (as Orca's are); without `--full` each `body` is cut to its first 200 characters.
+
+A cut is never silent. With `--json` a cut row also carries `bodyTruncated: true` and `bodyChars`, the full length in characters. Without `--json` the same two fields are there and the body ends with `... (+N chars; full text: pod inbox --id <message_id>)`. A row that was not cut has neither field.
+
+`--id <message_id>` prints that one message whole, from any mailbox, as `{"mailbox", "messages": [row], "count": 1}`. It takes no `--terminal`, `--run`, or `--limit`. An unknown ID is a usage error (exit 2).
+
+`--questions` lists only the Run's questions that still wait for an answer, the longest waiting first, with whole bodies. Answer one with `pod reply --id <messageId> --body "<answer>"`. It takes no `--terminal` or `--id`.
+
+```json
+{"mailbox": "run:run_7f3a2c", "questions": [
+  {"messageId": "msg_31ac40", "askerHandle": "terra-k3x9", "dispatchId": "ctx_9d41e7", "ageSeconds": 420, "body": "Use the v1 or v2 schema?"}], "count": 1}
+```
 
 ```json
 {"mailbox": "run:run_7f3a2c", "messages": [

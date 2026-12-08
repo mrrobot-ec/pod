@@ -702,6 +702,37 @@ impl Herdr for FakeHerdr {
         })
     }
 
+    fn pane_split(
+        &self,
+        pane_id: &str,
+        direction: &str,
+        _cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Result<PaneInfo> {
+        self.record(format!("pane_split:{pane_id}:{direction}"));
+        let mut state = self.state.lock().expect("fake herdr mutex poisoned");
+        let Some(workspace_id) = state.panes.get(pane_id).map(|p| p.workspace_id.clone()) else {
+            return Err(PodError::new(
+                ErrorCode::HerdrError,
+                format!("pane {pane_id} not found"),
+                &["herdr status server"],
+            ));
+        };
+        let id = state.next_id;
+        state.next_id += 1;
+        let pane = PaneInfo {
+            pane_id: format!("pane_{id}"),
+            terminal_id: format!("term_{id}"),
+            workspace_id,
+        };
+        state.panes.insert(pane.pane_id.clone(), pane.clone());
+        drop(state);
+        for (key, value) in env {
+            self.record(format!("pane_env:{}:{key}={value}", pane.pane_id));
+        }
+        Ok(pane)
+    }
+
     fn tab_close(&self, tab_id: &str) -> Result<()> {
         self.record(format!("tab_close:{tab_id}"));
         self.state

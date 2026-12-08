@@ -286,6 +286,31 @@ impl Herdr for SocketHerdr {
         })
     }
 
+    fn pane_split(
+        &self,
+        pane_id: &str,
+        direction: &str,
+        cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Result<PaneInfo> {
+        let env: serde_json::Map<String, Value> = env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
+            .collect();
+        let result = self.expected(
+            "pane.split",
+            json!({
+                "target_pane_id": pane_id,
+                "direction": direction,
+                "cwd": cwd,
+                "focus": false,
+                "env": env
+            }),
+            "pane_info",
+        )?;
+        pane_info(field(&result, "pane", "pane.split")?)
+    }
+
     fn tab_close(&self, tab_id: &str) -> Result<()> {
         self.expected("tab.close", json!({"tab_id": tab_id}), "ok")?;
         Ok(())

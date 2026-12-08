@@ -922,6 +922,7 @@ fn board_opens_dagr_in_a_tab_with_dagr_run() {
         &env.engine,
         &file,
         std::path::Path::new("/opt/dagr bin/dagr"),
+        None,
     )
     .unwrap();
     let calls = env.herdr.calls();
@@ -936,6 +937,48 @@ fn board_opens_dagr_in_a_tab_with_dagr_run() {
             .submissions()
             .iter()
             .any(|(target, text)| *target == pane && text.contains("'/opt/dagr bin/dagr'"))
+    );
+}
+
+/// `--split` puts the board beside the caller instead of in a tab of its
+/// own: moving a board pane afterwards ends dagr (seen live 2026-11-11).
+#[test]
+fn board_splits_the_callers_pane_instead_of_opening_a_tab() {
+    let mut env = TestEnv::new();
+    env.as_caller("term-coord", 42);
+    let file = env.engine.paths.board_dir.join(RUN).join("run.json");
+    for side in ["right", "down"] {
+        let pane = pod::cli::commands::env::open_dagr(
+            &env.engine,
+            &file,
+            std::path::Path::new("/opt/dagr"),
+            Some(side),
+        )
+        .unwrap();
+        let calls = env.herdr.calls();
+        assert!(
+            calls.contains(&format!("pane_split:pane-term-coord:{side}")),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&format!("pane_env:{pane}:DAGR_RUN={}", file.display())));
+        assert!(calls.contains(&format!("pane_send_keys:{pane}:Enter")));
+        assert!(
+            !calls.iter().any(|call| call.starts_with("tab_create")),
+            "{calls:?}"
+        );
+    }
+}
+
+#[test]
+fn board_split_takes_only_right_or_down() {
+    let env = TestEnv::new();
+    let bin = env.tmp.path().join("bin");
+    let output = pod_board(&env, &bin, &["--run", RUN, "--split", "left"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("right") && stderr.contains("down"),
+        "{stderr}"
     );
 }
 

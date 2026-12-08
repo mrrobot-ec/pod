@@ -17,6 +17,16 @@ use crate::error::{PodError, Result};
 /// `--retry-request` ID (null without one) and `replayed` says whether the
 /// stored receipt was returned instead of mutating again.
 pub(crate) fn emit_mutation<T: Serialize>(ctx: &Ctx, receipt: &T, replayed: bool) -> Result<()> {
+    output::emit_ok(ctx.json, &mutation_value(ctx, receipt, replayed)?);
+    Ok(())
+}
+
+/// A receipt with its `mutation` field.
+pub(crate) fn mutation_value<T: Serialize>(
+    ctx: &Ctx,
+    receipt: &T,
+    replayed: bool,
+) -> Result<Value> {
     let mut value = serde_json::to_value(receipt)
         .map_err(|error| PodError::store(format!("could not serialize receipt: {error}")))?;
     if let Value::Object(fields) = &mut value {
@@ -25,6 +35,5 @@ pub(crate) fn emit_mutation<T: Serialize>(ctx: &Ctx, receipt: &T, replayed: bool
             json!({"requestId": ctx.retry_request, "replayed": replayed}),
         );
     }
-    output::emit_ok(ctx.json, &value);
-    Ok(())
+    Ok(value)
 }

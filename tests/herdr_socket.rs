@@ -711,3 +711,29 @@ fn socket_worktree_calls_name_the_folder_as_cwd() {
         json!({"cwd": "/repo/.wt/mb-1", "trust_repository": false})
     );
 }
+
+#[test]
+fn socket_pane_split_sends_the_target_direction_and_env() {
+    let server = MockServer::one(|request| {
+        json!({"id": request["id"], "result": {"type": "pane_info", "pane":
+            {"pane_id": "p_2", "terminal_id": "term_2", "workspace_id": "w_1", "tab_id": "t_1",
+             "focused": false, "agent_status": "unknown", "revision": 0}}})
+    });
+    let herdr = SocketHerdr::connect(server.path()).expect("connect socket client");
+    let pane = herdr
+        .pane_split(
+            "p_1",
+            "down",
+            Path::new("/tmp"),
+            &[("DAGR_RUN", "/state/run.json")],
+        )
+        .expect("pane.split");
+    assert_eq!(pane.pane_id, "p_2");
+    let request: Value = serde_json::from_str(&server.request()).expect("request JSON");
+    assert_eq!(request["method"], "pane.split");
+    assert_eq!(
+        request["params"],
+        json!({"target_pane_id": "p_1", "direction": "down", "cwd": "/tmp", "focus": false,
+               "env": {"DAGR_RUN": "/state/run.json"}})
+    );
+}

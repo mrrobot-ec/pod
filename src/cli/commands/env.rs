@@ -78,8 +78,12 @@ pub struct UsageArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct BoardArgs {
+    /// Select the Run
     #[arg(long)]
     pub run: Option<String>,
+    /// Open the board in a split of your pane instead of a new tab
+    #[arg(long, value_parser = ["right", "down"])]
+    pub split: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -512,7 +516,7 @@ pub fn board(ctx: &Ctx, args: BoardArgs) -> Result<()> {
     let dagr = find_on_path("dagr");
     let mut warnings = Vec::new();
     let pane = dagr.as_deref().and_then(|dagr| {
-        open_dagr(&engine, &board_file, dagr)
+        open_dagr(&engine, &board_file, dagr, args.split.as_deref())
             .map_err(|error| warnings.push(format!("dagr was not opened: {}", error.message)))
             .ok()
     });
@@ -543,42 +547,56 @@ fn focused_run(engine: &Engine) -> Option<crate::ids::RunId> {
 }
 
 /// Opens herdr-dagr on `board_file`: a new, focused tab in the caller's (or
-/// the focused pane's) workspace whose shell has `DAGR_RUN` set, then the
-/// `dagr view <file>` typed into it through safe input (paste, confirm,
-/// Enter). pod never runs dagr itself; the tab's shell does. Returns the
-/// board pane.
-pub fn open_dagr(engine: &Engine, board_file: &Path, dagr: &Path) -> Result<String> {
-    let caller_pane = engine.caller.as_ref().and_then(|c| c.pane_id.clone());
-    let workspace = match caller_pane {
-        Some(pane) => engine.herdr.pane_get(&pane)?.map(|pane| pane.workspace_id),
-        None => None,
-    };
-    let workspace = match workspace {
-        Some(workspace) => workspace,
-        None => engine.herdr.pane_current()?.workspace_id,
-    };
+/// the focused pane's) workspace, or with `split` (`right` or `down`) a split
+/// of that pane, whose shell has `DAGR_RUN` set, then the `dagr view <file>`
+/// typed into it through safe input (paste, confirm, Enter). pod never runs
+/// dagr itself; the new shell does. Returns the board pane.
+pub fn open_dagr(
+    engine: &Engine,
+    board_file: &Path,
+    dagr: &Path,
+    split: Option<&str>,
+) -> Result<String> {
     let cwd = board_file.parent().unwrap_or(Path::new("/"));
     let board = board_file.display().to_string();
-    let tab = engine.herdr.tab_create(
-        &workspace,
-        "board",
-        cwd,
-        true,
-        &[("DAGR_RUN", board.as_str())],
-    )?;
-    crate::engine::lifecycle::wait_for_shell(engine, &tab.pane_id, 10_000)?;
+    let env = [("DAGR_RUN", board.as_str())];
+    let caller_pane = engine.caller.as_ref().and_then(|c| c.pane_id.clone());
+    let pane_id = match split {
+        Some(side) => {
+            let from = match caller_pane {
+                Some(pane) => pane,
+                None => engine.herdr.pane_current()?.pane_id,
+            };
+            engine.herdr.pane_split(&from, side, cwd, &env)?.pane_id
+        }
+        None => {
+            let workspace = match caller_pane {
+                Some(pane) => engine.herdr.pane_get(&pane)?.map(|pane| pane.workspace_id),
+                None => None,
+            };
+            let workspace = match workspace {
+                Some(workspace) => workspace,
+                None => engine.herdr.pane_current()?.workspace_id,
+            };
+            engine
+                .herdr
+                .tab_create(&workspace, "board", cwd, true, &env)?
+                .pane_id
+        }
+    };
+    crate::engine::lifecycle::wait_for_shell(engine, &pane_id, 10_000)?;
     // `dagr view <file>`: dagr without a subcommand only prints its usage.
     let command = format!(
         "{} view {}",
         crate::engine::lifecycle::shell_quote(&dagr.display().to_string()),
         crate::engine::lifecycle::shell_quote(&board)
     );
-    match crate::engine::safe_input::type_command(engine.herdr.as_ref(), &tab.pane_id, &command)? {
-        crate::engine::safe_input::InputOutcome::Delivered => Ok(tab.pane_id),
+    match crate::engine::safe_input::type_command(engine.herdr.as_ref(), &pane_id, &command)? {
+        crate::engine::safe_input::InputOutcome::Delivered => Ok(pane_id),
         other => Err(PodError::new(
             crate::error::ErrorCode::HerdrError,
-            format!("typing dagr into the board tab was not confirmed: {other:?}"),
-            &["Run dagr in the board tab yourself; DAGR_RUN is already set there."],
+            format!("typing dagr into the board pane was not confirmed: {other:?}"),
+            &["Run `dagr view \"$DAGR_RUN\"` in the board pane yourself."],
         )),
     }
 }

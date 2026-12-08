@@ -118,14 +118,24 @@ pub struct ReplyArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct InboxArgs {
+    /// Return at most this many rows (100 at most)
     #[arg(long)]
     pub limit: Option<u32>,
+    /// Read that worker's mailbox
     #[arg(long)]
     pub terminal: Option<String>,
+    /// Do not cut bodies
     #[arg(long)]
     pub full: bool,
+    /// Select the Run
     #[arg(long)]
     pub run: Option<String>,
+    /// Print one message whole, by its id
+    #[arg(long, conflicts_with_all = ["terminal", "run", "limit"])]
+    pub id: Option<String>,
+    /// List the Run's questions that still wait for an answer
+    #[arg(long, conflicts_with_all = ["terminal", "id"])]
+    pub questions: bool,
 }
 
 // ---- handlers -------------------------------------------------------------
@@ -302,14 +312,23 @@ pub fn check(ctx: &Ctx, args: CheckArgs) -> Result<()> {
             &hash,
             |tx| engine::deliveries::worker_check_in(tx, now, &caller.terminal_id, &handle),
         )?;
-        if let Some(row) = messages.first() {
-            engine.after_commit(&row.run_id, &[])?;
-        }
         let mut value = json!({"messages": messages, "count": messages.len()});
         if args.format {
             value["formatted"] = json!(format_messages(&messages));
         }
-        return super::emit_mutation(ctx, &value, replayed);
+        // These are marked read by returning them, so a reader that is gone
+        // (`pod check | head`) must not cost the worker its mail. A replay
+        // marked nothing, so it has nothing to give back.
+        let written = output::try_emit_ok(ctx.json, &super::mutation_value(ctx, &value, replayed)?);
+        if written.is_err() && !replayed {
+            engine
+                .store
+                .tx(|tx| engine::deliveries::put_back_in(tx, &messages))?;
+        }
+        if let Some(row) = messages.first() {
+            engine.after_commit(&row.run_id, &[])?;
+        }
+        return written.map_err(|error| unread_after_failed_write(&handle, &error));
     }
     let mailbox = if let Some(run) = args.run.as_deref() {
         format!("run:{run}")
@@ -390,6 +409,18 @@ pub fn check(ctx: &Ctx, args: CheckArgs) -> Result<()> {
     }
     let _explicit_unread = args.unread;
     super::emit_mutation(ctx, &value, replayed)
+}
+
+fn unread_after_failed_write(handle: &str, error: &std::io::Error) -> PodError {
+    let again = format!("Run `pod check --terminal {handle}` again and take all of its output.");
+    let part = format!(
+        "To read only part of a mailbox, run `pod inbox --terminal {handle} --limit <n>`, which marks nothing."
+    );
+    PodError::new(
+        crate::ErrorCode::Usage,
+        format!("stdout could not be written ({error}); the messages stay unread"),
+        &[&again, &part],
+    )
 }
 
 /// The workers a check released, for the receipt's `released`.
@@ -538,9 +569,13 @@ pub fn reply(ctx: &Ctx, args: ReplyArgs) -> Result<()> {
 }
 
 /// Read-only. Rows are the full message rows `check` returns, newest first;
-/// without `--full` each body is cut to its first 200 characters.
+/// without `--full` each body is cut to its first 200 characters, and a cut
+/// row says so.
 pub fn inbox(ctx: &Ctx, args: InboxArgs) -> Result<()> {
     let engine = ctx.read_engine()?;
+    if let Some(id) = args.id.as_deref() {
+        return inbox_one(ctx, &engine, &MessageId::from_str(id)?);
+    }
     let mailbox = if let Some(handle) = args.terminal.as_deref() {
         engine::messages::mailbox_for(&engine, Some(handle))?
     } else if let Some(run) = args.run.as_deref() {
@@ -548,17 +583,22 @@ pub fn inbox(ctx: &Ctx, args: InboxArgs) -> Result<()> {
     } else {
         engine::messages::mailbox_for(&engine, None)?
     };
-    let mut rows = engine::deliveries::check_all(&engine, &mailbox, &[])?;
-    rows.truncate(args.limit.unwrap_or(100).min(100) as usize);
-    if !args.full {
-        for row in &mut rows {
-            if let Some(body) = row.body.as_mut()
-                && let Some((cut, _)) = body.char_indices().nth(INBOX_BODY_CHARS)
-            {
-                body.truncate(cut);
-            }
-        }
+    let limit = args.limit.unwrap_or(100).min(100) as usize;
+    if args.questions {
+        return inbox_questions(ctx, &engine, &mailbox, limit);
     }
+    let mut rows = engine::deliveries::check_all(&engine, &mailbox, &[])?;
+    rows.truncate(limit);
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            if args.full {
+                json!(row)
+            } else {
+                preview(row, ctx.json)
+            }
+        })
+        .collect();
     let count = rows.len();
     output::emit_ok(
         ctx.json,
@@ -569,6 +609,76 @@ pub fn inbox(ctx: &Ctx, args: InboxArgs) -> Result<()> {
 
 /// Characters of each body `inbox` shows without `--full`.
 const INBOX_BODY_CHARS: usize = 200;
+
+/// A row with its body cut for `inbox`. A cut is never silent (workers read
+/// one as a lost message, 2026-11-14): `bodyTruncated` and `bodyChars` say
+/// so, and a person's output names the command that prints the rest.
+fn preview(mut row: message_rows::MessageRow, json_output: bool) -> Value {
+    let Some(body) = row.body.as_mut() else {
+        return json!(row);
+    };
+    let Some((cut, _)) = body.char_indices().nth(INBOX_BODY_CHARS) else {
+        return json!(row);
+    };
+    let chars = body.chars().count();
+    body.truncate(cut);
+    if !json_output {
+        body.push_str(&format!(
+            "... (+{} chars; full text: pod inbox --id {})",
+            chars - INBOX_BODY_CHARS,
+            row.id
+        ));
+    }
+    let mut value = json!(row);
+    value["bodyTruncated"] = json!(true);
+    value["bodyChars"] = json!(chars);
+    value
+}
+
+fn inbox_one(ctx: &Ctx, engine: &engine::Engine, id: &MessageId) -> Result<()> {
+    let row = engine
+        .store
+        .read(|tx| message_rows::get(tx, id))?
+        .ok_or_else(|| {
+            PodError::new(
+                crate::ErrorCode::Usage,
+                format!("unknown message {id}"),
+                &["Run `pod inbox --run <run_id>` to list a Run's messages and their ids."],
+            )
+        })?;
+    output::emit_ok(
+        ctx.json,
+        &json!({"mailbox": row.mailbox, "messages": [row], "count": 1}),
+    );
+    Ok(())
+}
+
+fn inbox_questions(ctx: &Ctx, engine: &engine::Engine, mailbox: &str, limit: usize) -> Result<()> {
+    let now = engine.clock.now();
+    let (run, questions) = engine.store.read(|tx| {
+        let run = engine::deliveries::run_for_mailbox(tx, mailbox)?;
+        let questions = question_rows::pending_for_run(tx, &run, limit)?;
+        Ok((run, questions))
+    })?;
+    let questions: Vec<Value> = questions
+        .into_iter()
+        .map(|question| {
+            json!({
+                "messageId": question.message_id,
+                "askerHandle": question.asker_handle,
+                "dispatchId": question.dispatch_id,
+                "ageSeconds": now.signed_duration_since(question.created_at).num_seconds().max(0),
+                "body": question.body,
+            })
+        })
+        .collect();
+    let count = questions.len();
+    output::emit_ok(
+        ctx.json,
+        &json!({"mailbox": format!("run:{run}"), "questions": questions, "count": count}),
+    );
+    Ok(())
+}
 
 fn request_id(ctx: &Ctx) -> Result<Option<RequestId>> {
     runs::request_id(ctx)

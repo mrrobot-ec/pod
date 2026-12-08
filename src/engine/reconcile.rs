@@ -20,12 +20,7 @@ pub struct ReconcileReport {
 /// Reconcile durable active Dispatches against herdr without inventing a task
 /// ending. A missing pane proves absence, not failure.
 pub fn startup(engine: &Engine) -> Result<ReconcileReport> {
-    let active = engine.store.read(|tx| {
-        Ok(dispatches::list(tx, 100_000)?
-            .into_iter()
-            .filter(|row| matches!(row.status.as_str(), "pending" | "dispatched"))
-            .collect::<Vec<_>>())
-    })?;
+    let active = engine.store.read(dispatches::list_active)?;
     let mut report = ReconcileReport::default();
     if active.is_empty() {
         return Ok(report);
@@ -212,9 +207,8 @@ fn coordinator_event(
 /// hosted several, else the most recent.
 fn dispatch_for_pane(engine: &Engine, pane_id: &str) -> Result<Option<DispatchId>> {
     engine.store.read(|tx| {
-        let candidates = workers::list(tx, 100_000)?
+        let candidates = workers::list_by_pane(tx, pane_id)?
             .into_iter()
-            .filter(|worker| worker.pane_id.as_deref() == Some(pane_id))
             .map(|worker| worker.dispatch_id)
             .collect::<Vec<_>>();
         for id in &candidates {

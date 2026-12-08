@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Every command spun a CPU core for seconds on an old store, because the queries it runs read whole tables. Store version 4 adds indexes for them, and the board and the stall sweep no longer load a worker's whole observation history. On a 125 MB store one tick went from over 6 s to under 0.3 s (seen live 2026-11-14). The first command after the upgrade adds the indexes once. Older builds then refuse the store, as after any migration.
+- `inbox` cut bodies to 200 characters without saying so. A cut row now carries `bodyTruncated` and `bodyChars`, and without `--json` ends with the command that prints the rest.
+- `worker-read --source screen` was refused, which left a caller that parses stdout with nothing. `screen` now means `terminal`.
+- A worker's `check` marked messages read even when its output could not be written (a closed pipe). They now stay unread.
+
+### Added
+
+- `inbox --id <message_id>` prints one message whole.
+- `inbox --questions` lists the Run's unanswered questions.
+- `board --split right|down` opens the board in a split of your pane instead of a new tab.
+
 ## [0.2.11] - 2026-10-28
 
 ### Fixed

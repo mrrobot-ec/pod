@@ -72,6 +72,16 @@ pub fn live_in_workspace(tx: &Tx<'_>, workspace_id: &str, except: &DispatchId) -
     Ok(count > 0)
 }
 
+/// Every worker a pane has hosted, newest first.
+pub fn list_by_pane(tx: &Tx<'_>, pane_id: &str) -> Result<Vec<WorkerRow>> {
+    let mut statement = tx.0.prepare(&format!(
+        "SELECT {COLUMNS} FROM workers WHERE pane_id = ?1 ORDER BY created_at DESC, rowid DESC"
+    ))?;
+    Ok(statement
+        .query_map([pane_id], from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn list(tx: &Tx<'_>, limit: usize) -> Result<Vec<WorkerRow>> {
     let mut statement = tx.0.prepare(&format!(
         "SELECT {COLUMNS} FROM workers ORDER BY created_at DESC, rowid DESC LIMIT ?1"

@@ -97,7 +97,7 @@ Reports pod's own state: version, resolved paths, store health, herdr reachabili
 
 ```json
 {"version": "0.1.0", "session": "default", "stateDir": "/Users/me/.local/state/pod/default",
- "store": {"path": "/Users/me/.local/state/pod/default/pod.db", "userVersion": 1, "ok": true},
+ "store": {"path": "/Users/me/.local/state/pod/default/pod.db", "userVersion": 4, "ok": true},
  "herdr": {"reachable": true, "version": "0.9.3"},
  "run": {"id": "run_7f3a2c", "source": "bound"}}
 ```
@@ -126,9 +126,9 @@ Each Dispatch ending shows the `termination_reason` and `termination_target` tha
 
 Errors: `store_access_denied`; a missing Run is a usage error (exit 2); there is no dedicated run-not-found code. Exit 0.
 
-### `pod board [--run <id>]`
+### `pod board [--run <id>] [--split <right|down>]`
 
-Rewrites the Run's `run.json` and reports its path. When a `dagr` executable is on `PATH`, it opens herdr-dagr: a new, focused tab named `board` in the caller's workspace (the focused pane's, for the plugin's `open-board` action) whose shell has `DAGR_RUN` set to that file, with the `dagr` path typed into it through safe input (paste, confirm, Enter); herdr's shell runs dagr, pod does not. `opened` is `true` with the board `pane` when that worked; otherwise `opened` is `false` and `warnings` says why (herdr unreachable, the typed command not confirmed). Without dagr, `install` gives the install command. The board is optional. Flag: `--run` (default: the bound Run, or for a caller that is not a pane the Run bound to herdr's focused pane; outside herdr `--run` is required). Every committing mutation already rewrites `run.json` (`Engine::after_commit`), and `reset` removes a deleted Run's board directory; `pod board` rewrites it once more and reports.
+Rewrites the Run's `run.json` and reports its path. When a `dagr` executable is on `PATH`, it opens herdr-dagr: a new, focused tab named `board` in the caller's workspace (the focused pane's, for the plugin's `open-board` action) whose shell has `DAGR_RUN` set to that file, with the `dagr` path typed into it through safe input (paste, confirm, Enter); herdr's shell runs dagr, pod does not. With `--split right` or `--split down` there is no new tab: pod splits the caller's pane (else the focused one) on that side, keeps the focus where it is, and runs dagr in the new pane the same way. Open the board where you want it, because moving a board pane with `herdr pane move` ends dagr. `opened` is `true` with the board `pane` when that worked; otherwise `opened` is `false` and `warnings` says why (herdr unreachable, the typed command not confirmed). Without dagr, `install` gives the install command. The board is optional. Flag: `--run` (default: the bound Run, or for a caller that is not a pane the Run bound to herdr's focused pane; outside herdr `--run` is required). Every committing mutation already rewrites `run.json` (`Engine::after_commit`), and `reset` removes a deleted Run's board directory; `pod board` rewrites it once more and reports.
 
 ```json
 {"run": "run_7f3a2c", "boardFile": "/Users/me/.local/state/pod/default/runs/run_7f3a2c/run.json", "opened": false, "dagr": "absent", "install": "herdr plugin install aemrebarut/herdr-dagr"}

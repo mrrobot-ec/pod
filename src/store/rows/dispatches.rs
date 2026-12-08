@@ -67,6 +67,16 @@ pub fn list(tx: &Tx<'_>, limit: usize) -> Result<Vec<DispatchRow>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Every `pending` or `dispatched` row of every Run, newest first.
+pub fn list_active(tx: &Tx<'_>) -> Result<Vec<DispatchRow>> {
+    let mut statement = tx.0.prepare(&format!(
+        "SELECT {COLUMNS} FROM dispatches WHERE status IN ('pending','dispatched') ORDER BY created_at DESC, rowid DESC"
+    ))?;
+    Ok(statement
+        .query_map([], from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn active_for_task(tx: &Tx<'_>, task: &TaskId) -> Result<Option<DispatchRow>> {
     Ok(tx.0.query_row(&format!("SELECT {COLUMNS} FROM dispatches WHERE task_id = ?1 AND status IN ('pending','dispatched')"), [task.as_str()], from_row).optional()?)
 }

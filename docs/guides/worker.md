@@ -119,6 +119,8 @@ If you are blocked on a missing fact or an ambiguity, do one of two things: ask 
 
 `pod check --terminal <worker_handle> --json` returns the unread messages in your Dispatch mailbox and marks them read on return. You do not acknowledge anything. An empty result means no new follow-ups; carry on.
 
+Take all of its output: never pipe it through `head` or `tail`. Bodies come whole. To look at part of your mailbox again, use `pod inbox --terminal <worker_handle> --limit <n>`, which marks nothing. `inbox` cuts long bodies and says so (`bodyTruncated`); `pod inbox --id <message_id>` prints one whole.
+
 If it returns `consumer_fenced`, your Dispatch is no longer yours: the coordinator stopped, abandoned, or replaced it. Stop work, do not send `worker_done`, and go idle.
 
 You may also see a line typed into your pane: ``You have N orchestration message(s). Run `pod check --terminal <worker_handle>`. Your brief: <path>.`` That is only a nudge. Run the `pod check` command it names, as above. pod types it by pasting the text, confirming it is on screen, and only then pressing Enter, and it repeats under a bounded policy of at most five attempts, each after the first at least 60 seconds apart. A nudge never carries the message itself, so it can repeat; the message stays stored until you read it.

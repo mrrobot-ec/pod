@@ -459,3 +459,82 @@ fn bad_limits_and_cursors_are_refused() {
     let empty = read(&env, Source::Auto, 5, None).unwrap();
     assert_eq!(empty.fallback_reason.as_deref(), Some("no_terminal"));
 }
+
+/// A caller that parses stdout must get one JSON document, whatever source it
+/// names (seen live 2026-11-12: `--source screen` left stdout empty, so the
+/// parse failed at its first character). A refusal is one JSON error object
+/// on stderr, as for every command.
+#[test]
+fn every_json_call_of_worker_read_prints_one_json_document() {
+    let env = TestEnv::new();
+    seed(&env, "claude", "");
+    env.engine
+        .store
+        .tx(|tx| {
+            tx.0.execute(
+                "INSERT INTO worker_archives (dispatch_id, kind, content, created_at) VALUES (?1, 'final_screen', 'first\nsecond\n', '2026-10-12T12:00:00Z')",
+                [DISPATCH],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let call = |args: &[&str]| {
+        env.pod(None)
+            .args(["worker-read", "--dispatch", DISPATCH, "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let parse = |bytes: &[u8]| -> serde_json::Value {
+        serde_json::from_slice(bytes)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(bytes)))
+    };
+
+    for source in [None, Some("auto"), Some("terminal"), Some("screen")] {
+        let args: Vec<&str> = source.map_or_else(Vec::new, |s| vec!["--source", s]);
+        let output = call(&args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{source:?}: {stderr}");
+        let value = parse(&output.stdout);
+        assert_eq!(value["source"], "terminal", "{source:?}");
+        assert_eq!(value["rows"][1]["text"], "second", "{source:?}");
+    }
+    for args in [
+        ["--source", "transcript"],
+        ["--source", "bogus"],
+        ["--limit", "0"],
+        ["--cursor", "nonsense"],
+    ] {
+        let output = call(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = parse(&output.stderr);
+        assert!(error["error"]["code"].is_string(), "{args:?}: {error}");
+        assert!(error["error"]["data"]["nextSteps"].is_array(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_missing_transcript_names_the_command_that_reads_the_screen() {
+    let env = TestEnv::new();
+    seed(&env, "claude", "");
+    let output = env
+        .pod(None)
+        .args([
+            "worker-read",
+            "--dispatch",
+            DISPATCH,
+            "--source",
+            "transcript",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "pod worker-read --dispatch {DISPATCH} --source terminal"
+        )),
+        "{stderr}"
+    );
+}

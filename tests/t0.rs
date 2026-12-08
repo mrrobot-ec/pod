@@ -91,11 +91,11 @@ fn store_open_creates_0600_file_and_0700_dir_and_wal() {
 }
 
 #[test]
-fn store_migrates_to_user_version_3_and_is_idempotent() {
+fn store_migrates_to_user_version_4_and_is_idempotent() {
     let tmp = tempdir().unwrap();
     let paths = test_paths(tmp.path());
-    assert_eq!(Store::open(&paths).unwrap().user_version().unwrap(), 3);
-    assert_eq!(Store::open(&paths).unwrap().user_version().unwrap(), 3);
+    assert_eq!(Store::open(&paths).unwrap().user_version().unwrap(), 4);
+    assert_eq!(Store::open(&paths).unwrap().user_version().unwrap(), 4);
 }
 
 #[test]
@@ -774,7 +774,7 @@ fn status_json_prints_paths() {
     let body: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["ok"], true);
     assert_eq!(body["session"], "default");
-    assert_eq!(body["store"]["userVersion"], 3);
+    assert_eq!(body["store"]["userVersion"], 4);
     assert_eq!(body["herdr"]["reachable"], true);
     assert!(
         body["paths"]["dbPath"]

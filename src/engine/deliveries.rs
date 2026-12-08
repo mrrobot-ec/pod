@@ -189,6 +189,15 @@ pub fn worker_check_in(
     Ok(rows)
 }
 
+/// Gives back what a worker check took when it could not be written out:
+/// `taken` holds the rows as they were before they were marked read.
+pub fn put_back_in(tx: &Tx<'_>, taken: &[MessageRow]) -> Result<()> {
+    for row in taken {
+        messages::mark_unread(tx, &row.id, row.delivered_at)?;
+    }
+    Ok(())
+}
+
 /// The Run a `run:<id>` or `dispatch:<id>` mailbox belongs to. An unknown Run
 /// or Dispatch is a usage error, as for any missing `--run`.
 pub(crate) fn run_for_mailbox(tx: &Tx<'_>, mailbox: &str) -> Result<RunId> {

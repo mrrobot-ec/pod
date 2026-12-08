@@ -1295,6 +1295,9 @@ impl Herdr for MinimalHerdr {
     ) -> Result<TabInfo> {
         self.unsupported()
     }
+    fn pane_split(&self, _: &str, _: &str, _: &Path, _: &[(&str, &str)]) -> Result<PaneInfo> {
+        self.unsupported()
+    }
     fn tab_close(&self, _: &str) -> Result<()> {
         self.unsupported()
     }

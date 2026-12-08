@@ -162,6 +162,15 @@ pub trait Herdr: Send + Sync {
         focus: bool,
         env: &[(&str, &str)],
     ) -> Result<TabInfo>;
+    /// Splits `pane_id` (herdr `pane.split`): a new, unfocused pane to its
+    /// `right` or `down` from it, whose shell starts with `env` added.
+    fn pane_split(
+        &self,
+        pane_id: &str,
+        direction: &str,
+        cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Result<PaneInfo>;
     fn tab_close(&self, tab_id: &str) -> Result<()>;
     /// Sets the tab's label (herdr `tab.rename`).
     fn tab_rename(&self, tab_id: &str, label: &str) -> Result<()>;

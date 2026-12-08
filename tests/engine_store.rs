@@ -771,7 +771,7 @@ fn dispatches_fence_ends_active_once_and_keeps_accepted_ending() {
 }
 
 #[test]
-fn a_version_2_store_migrates_to_3_with_a_budget_column() {
+fn a_version_2_store_migrates_to_latest_with_a_budget_column() {
     let tmp = tempdir().unwrap();
     let paths = test_paths(tmp.path());
     drop(Store::open(&paths).unwrap());
@@ -792,7 +792,7 @@ fn a_version_2_store_migrates_to_3_with_a_budget_column() {
         .unwrap();
     drop(connection);
     let store = Store::open(&paths).unwrap();
-    assert_eq!(store.user_version().unwrap(), 3);
+    assert_eq!(store.user_version().unwrap(), 4);
     let columns: Vec<String> = store
         .read(|tx| {
             let mut statement = tx.0.prepare("PRAGMA table_info(runs)")?;

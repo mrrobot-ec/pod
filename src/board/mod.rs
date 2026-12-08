@@ -155,12 +155,15 @@ fn export_inner(
         })?
         .collect::<std::result::Result<_, _>>()?;
 
-    // Latest observation per dispatch: rows arrive oldest first, later ones win.
+    // Latest observation per dispatch, one index lookup each: a Run's whole
+    // history can be most of the table.
     let mut liveness: HashMap<String, (String, String)> = HashMap::new();
     let mut stmt = conn.prepare_cached(
-        "SELECT o.dispatch_id, o.liveness, o.observed_at FROM observations o \
-         JOIN dispatches d ON d.id = o.dispatch_id WHERE d.run_id = ?1 \
-         ORDER BY o.observed_at, o.rowid",
+        "SELECT o.dispatch_id, o.liveness, o.observed_at FROM dispatches d \
+         JOIN observations o ON o.rowid = ( \
+             SELECT l.rowid FROM observations l WHERE l.dispatch_id = d.id \
+             ORDER BY l.observed_at DESC, l.rowid DESC LIMIT 1) \
+         WHERE d.run_id = ?1",
     )?;
     for row in stmt.query_map([run_id], |r| {
         Ok((

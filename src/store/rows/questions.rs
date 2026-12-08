@@ -48,6 +48,37 @@ pub fn list(tx: &Tx<'_>, limit: usize) -> Result<Vec<QuestionRow>> {
         .query_map([limit as i64], from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
+/// A question still waiting for its answer, with the text asked.
+#[derive(Clone, Debug)]
+pub struct PendingQuestion {
+    pub message_id: String,
+    pub dispatch_id: Option<String>,
+    pub asker_handle: String,
+    pub created_at: DateTime<Utc>,
+    pub body: Option<String>,
+}
+
+/// The Run's pending questions, the longest waiting first.
+pub fn pending_for_run(tx: &Tx<'_>, run: &RunId, limit: usize) -> Result<Vec<PendingQuestion>> {
+    let mut statement = tx.0.prepare(
+        "SELECT q.message_id, q.dispatch_id, q.asker_handle, q.created_at, m.body
+         FROM questions q JOIN messages m ON m.id = q.message_id
+         WHERE q.run_id = ?1 AND q.status = 'pending'
+         ORDER BY q.created_at, q.rowid LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![run.as_str(), limit as i64], |row| {
+            Ok(PendingQuestion {
+                message_id: row.get(0)?,
+                dispatch_id: row.get(1)?,
+                asker_handle: row.get(2)?,
+                created_at: parse_timestamp(row.get(3)?, 3)?,
+                body: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub fn update_status(tx: &Tx<'_>, id: &MessageId, value: &str) -> Result<()> {
     update_column(tx, "questions", "status", "message_id", id.as_str(), value)
 }

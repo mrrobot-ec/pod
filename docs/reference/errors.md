@@ -36,7 +36,7 @@ The `data.nextSteps` column says what pod tells the caller to do. The spec names
 | `reset_requires_force` | `reset` without `--force` while the Run has live workers, or `--scope all` without `--force`. `data.liveWorkers` lists the live workers. | Stop or release the live workers listed, or rerun with `--force`. | 1 |
 | `limit_reached` | `worker-start` or `dispatch` while a `[limits]` cap is hit (`max_active_workers`, or `max_active_per_kind` for the worker's kind), or a fresh usage window is at `pause_above_percent`. `data` carries `limit` (`max_active_workers`, `max_active_per_kind:<kind>`, or `pause_above_percent`) with `current` and `max`, or with `window`, `usedPercent`, and `max`. | The first step names the limit and the count or window. Wait for a worker to finish or the window to reset, stop a worker with `pod worker-stop --dispatch <id>`, or raise the limit in `config.toml`. | 1 |
 | `budget_exceeded` | `worker-start` or `dispatch` on a Run whose `--budget-usd` is spent: the cost its workers reported is at or above it. `data` carries `spentUsd` and `budgetUsd`. Cost is the agents' own report and may differ from the bill. | Finish the remaining work without a new worker, or start a new Run with a larger budget. | 1 |
-| `usage` | Command-line or configuration input is invalid. This is the error-envelope form of a usage error. | Run the command with `--help` to see valid arguments. | 2 |
+| `usage` | Command-line or configuration input is invalid. This is the error-envelope form of a usage error. Also a worker's `check` whose stdout cannot be written (the messages stay unread). | Run the command with `--help` to see valid arguments. Some refusals name the exact command to run instead. | 2 |
 
 ## Notes
 

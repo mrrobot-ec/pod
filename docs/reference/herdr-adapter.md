@@ -55,6 +55,7 @@ next_steps: ["herdr status server"] }`, except:
 | `pane_send_keys` | `pane.send_keys {pane_id,keys}` → `ok`; safe input uses `Enter` only after confirming pasted text. |
 | `pane_close` | `pane.close {pane_id}` → `ok`. |
 | `tab_create` | `tab.create {workspace_id,label,cwd,focus,env:{}}` → `tab_created.tab.tab_id` plus `root_pane.pane_id`. |
+| `pane_split` | `pane.split {target_pane_id,direction,cwd,focus:false,env:{}}` → `pane_info.pane` (the new pane; seen on herdr 0.9.4). `direction` is `right` or `down`. |
 | `tab_close` | `tab.close {tab_id}` → `ok`. |
 | `workspace_get` | `workspace.get {workspace_id}` → ID, label, optional worktree checkout path, and `tab_count`, `pane_count`, and `agent_status` when herdr reports them; confirmed missing targets are `None`. |
 | `workspace_close` | `workspace.close {workspace_id}` → `ok`; returns whether herdr closed the space. Used by release for a space herdr opened for the placement, only when `workspace_get` shows one tab, one pane, and no agent. The error code `workspace_group_close_required` means linked worktree spaces of that repository are still open: it returns false, closes nothing, and pod never passes `close_group` (the group is not pod's to close). Release lists the refusal as `workspace_group_open:<id>` and retries at the next release in the Run. Any other error is a warning. |

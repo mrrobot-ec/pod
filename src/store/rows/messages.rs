@@ -169,6 +169,15 @@ pub fn mark_read(tx: &Tx<'_>, id: &MessageId, now: DateTime<Utc>) -> Result<()> 
     Ok(())
 }
 
+/// Puts back a message `mark_read` took, with the `delivered_at` it had.
+pub fn mark_unread(tx: &Tx<'_>, id: &MessageId, delivered_at: Option<DateTime<Utc>>) -> Result<()> {
+    tx.0.execute(
+        "UPDATE messages SET read = 0, delivered_at = ?2 WHERE id = ?1",
+        params![id.as_str(), optional_timestamp(delivered_at.as_ref())],
+    )?;
+    Ok(())
+}
+
 /// The first accepted `worker_done` whose payload names `dispatch`.
 pub fn first_worker_done(tx: &Tx<'_>, dispatch: &str) -> Result<Option<MessageRow>> {
     Ok(tx

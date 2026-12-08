@@ -138,7 +138,7 @@ See [`store_access_denied`](#store_access_denied) below.
 
 ### pod updated during a run
 
-**Behaviour:** Migrations only add tables and columns, so running workers keep working. But the first command of a newer pod migrates the session's store, and from then on every older build refuses it with `store user_version N is newer than supported version M`, including the `pod` that workers already running call for heartbeats (seen 2026-10-14).
+**Behaviour:** Migrations only add tables, columns, and indexes, so running workers keep working. But the first command of a newer pod migrates the session's store, and from then on every older build refuses it with `store user_version N is newer than supported version M`, including the `pod` that workers already running call for heartbeats (seen 2026-10-14).
 
 **Fix:** Upgrade the installed `pod` (`~/.local/bin/pod`) and the binary every worker calls at the same time. `pod doctor` names the store's schema and its own without migrating anything. Never run a build from a worktree or `target/` (`cargo run`, `./target/release/pod`) inside a herdr pane of the live session: the `HERDR_` variables point it at the live store, which it migrates. Unset them first (`unset $(env | grep '^HERDR_' | cut -d= -f1)`), as `scripts/e2e.sh` and `scripts/live.sh` do, or use `POD_STATE_DIR` for a scratch store.
 
@@ -185,6 +185,18 @@ See [`store_access_denied`](#store_access_denied) below.
 **Cause:** pod types a nudge only when the recipient's `presence` is `present` and `activity` is `idle_at_prompt` on evidence under 15 seconds old, its pane has been quiet for 3 seconds, the mailbox has no outstanding unacknowledged Delivery, and no nudge is in flight. An absent, stale, or mid-delivery recipient is recorded `skipped` with the reason. A working recipient, a quiet window not yet proven (the mail arrived within 3 seconds of the recipient going idle, or its screen changed since, as when a person is typing), or a wake in flight records nothing, and the next idle hook, tick, or mutating `pod` command retries at once, without waiting. A nudge is attention only and proves nothing about reading.
 
 **Fix:** Do not wait on a nudge. The worker runs `pod check --terminal <handle>` at its checkpoints, and mail is re-offered when herdr reports that agent going idle, up to five attempts. See [Wake ladder exhausted](#wake-ladder-exhausted).
+
+### The board pane closed after it was moved
+
+**Cause:** `herdr pane move` on the board pane ends the `dagr` process in it, and the pane closes with it (seen 2026-11-11). This is herdr's or dagr's behaviour; pod only types the command into the pane.
+
+**Fix:** Open it again where you want it: `pod board --split right` or `pod board --split down` splits your pane, and `pod board` opens a new tab. Do not move the pane afterwards.
+
+### Every command is slow on an old store
+
+**Cause:** Before store version 4 several queries read whole tables, so a store with months of runs made each command spin a CPU core for seconds (seen 2026-11-14 at 125 MB).
+
+**Fix:** Upgrade `pod`. The first command adds the indexes once (a second or two on a store of that size, and the file grows by about a sixth). Indexes you added by hand stay and can be dropped.
 
 ### A `worker_done` was rejected
 

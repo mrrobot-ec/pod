@@ -91,6 +91,7 @@ pub const USER_TYPING: &str = "user_typing:";
 
 /// The observation reason a bare read of the worker's input writes once a
 /// person's typing was seen: the only thing that clears `interruption`.
+/// `user_typing` and its index spell the value out.
 pub const INPUT_BARE: &str = "input_bare";
 
 /// What the latest read of the worker's input saw: the text a person typed,
@@ -101,9 +102,9 @@ pub fn user_typing(tx: &Tx<'_>, dispatch: &DispatchId) -> Result<Option<String>>
     let reason: Option<String> =
         tx.0.query_row(
             "SELECT reason FROM observations
-             WHERE dispatch_id = ?1 AND (reason LIKE 'user_typing:%' OR reason = ?2)
+             WHERE dispatch_id = ?1 AND (reason LIKE 'user_typing:%' OR reason = 'input_bare')
              ORDER BY observed_at DESC, rowid DESC LIMIT 1",
-            (dispatch.as_str(), INPUT_BARE),
+            [dispatch.as_str()],
             |row| row.get(0),
         )
         .optional()?;
@@ -667,43 +668,48 @@ struct Evidence {
     observed_at: DateTime<Utc>,
 }
 
+/// The latest observation of the Dispatch and, after it, the latest one from
+/// herdr (the same row twice when they are one). Nothing reads further back,
+/// and a long-lived Dispatch holds tens of thousands of rows.
 fn evidence_rows(tx: &Tx<'_>, dispatch: &DispatchId) -> Result<Vec<Evidence>> {
-    let mut statement = tx.0.prepare(
+    let mut rows = Vec::new();
+    for query in [
         "SELECT activity, presence, needs_input, evidence_source, observed_at
          FROM observations WHERE dispatch_id = ?1
-         ORDER BY observed_at DESC, rowid DESC",
-    )?;
-    let encoded = statement
-        .query_map([dispatch.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    encoded
-        .into_iter()
-        .map(
-            |(activity, presence, needs_input, evidence_source, observed_at)| {
-                Ok(Evidence {
-                    activity,
-                    presence,
-                    needs_input: serde_json::from_str(&needs_input).map_err(|error| {
-                        PodError::store(format!("invalid needs_input observation: {error}"))
-                    })?,
-                    evidence_source,
-                    observed_at: DateTime::parse_from_rfc3339(&observed_at)
-                        .map(|value| value.with_timezone(&Utc))
-                        .map_err(|error| {
-                            PodError::store(format!("invalid observation timestamp: {error}"))
-                        })?,
-                })
-            },
-        )
-        .collect()
+         ORDER BY observed_at DESC, rowid DESC LIMIT 1",
+        "SELECT activity, presence, needs_input, evidence_source, observed_at
+         FROM observations WHERE dispatch_id = ?1 AND evidence_source = 'herdr_state'
+         ORDER BY observed_at DESC, rowid DESC LIMIT 1",
+    ] {
+        let encoded =
+            tx.0.query_row(query, [dispatch.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((activity, presence, needs_input, evidence_source, observed_at)) = encoded else {
+            continue;
+        };
+        rows.push(Evidence {
+            activity,
+            presence,
+            needs_input: serde_json::from_str(&needs_input).map_err(|error| {
+                PodError::store(format!("invalid needs_input observation: {error}"))
+            })?,
+            evidence_source,
+            observed_at: DateTime::parse_from_rfc3339(&observed_at)
+                .map(|value| value.with_timezone(&Utc))
+                .map_err(|error| {
+                    PodError::store(format!("invalid observation timestamp: {error}"))
+                })?,
+        });
+    }
+    Ok(rows)
 }
 
 fn normalize_activity(value: &str) -> String {
